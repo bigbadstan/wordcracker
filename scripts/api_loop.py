@@ -89,6 +89,7 @@ def stream_answer(question: str, data_only: bool = False,
     optional_miss = False
     budget_exceeded = False
     saw_answer = False
+    personal = (ask_kwargs.get("research") or {}).get("action") == "reader"
 
     def _envelope(event: dict) -> dict:
         return {
@@ -143,7 +144,9 @@ def stream_answer(question: str, data_only: bool = False,
                            **{k: ev[k] for k in ("step_idx", "total") if k in ev},
                            "optional": ev.get("optional") is True})
                 tr = ev.get("_result")   # live ToolResult (stream_render=True)
-                if tr is not None and ok:
+                # A reader request produces a single joined, re-ranked table.
+                # Streaming the download pool first would contradict that order.
+                if tr is not None and ok and not personal:
                     for table in extract_tables(tr.tool, tr.data):
                         tables.append(table)
                         yield _ev("table", table)
@@ -167,6 +170,12 @@ def stream_answer(question: str, data_only: bool = False,
                 if not saw_answer and not saw_error:
                     saw_error = True
                     yield _ev("error", {"message": "Ответ прерван.", "kind": "pipeline"})
+                if personal:
+                    saved = (ev.get("research") or {}).get("result") or {}
+                    for table in saved.get("tables", []):
+                        if table.get("tool") == "reader_books":
+                            tables.append(table)
+                            yield _ev("table", table)
                 yield _ev("done", _envelope(ev))
                 return
             elif kind == "budget_exceeded":

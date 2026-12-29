@@ -1139,17 +1139,25 @@ def _deadline_answer(question, plan, results):
     return text, {"fallback_reason": "deadline"}
 
 
+def _visible_args(args):
+    # Per-reader exclusions are private. Do not echo them in the plan,
+    # JSON response or an SSE tool event.
+    if isinstance(args, dict) and "exclude_pg_ids" in args:
+        return {k: v for k, v in args.items() if k != "exclude_pg_ids"}
+    return args
+
+
 def _stream_execution(plan, dag, report, request_budget, cancel_event, stream_render):
     if dag:
         ordered = router_mod._spec_mod.topological_order(dag)
         yield {"event": "v4_plan", "intent_hint": plan.intent, "rationale": dag.rationale,
-               "steps": [{"id": s.id, "tool": s.tool, "args": s.args, "needs": s.needs}
+               "steps": [{"id": s.id, "tool": s.tool, "args": _visible_args(s.args), "needs": s.needs}
                          for s in ordered],
                "total": len(ordered), "render_hint": dag.render_hint,
                "elapsed_s": round(report.elapsed_s, 2), "attempts": report.attempts}
     else:
         yield {"event": "plan", "total": len(plan.steps),
-               "steps": [{"tool": s.tool, "args": s.args} for s in plan.steps]}
+               "steps": [{"tool": s.tool, "args": _visible_args(s.args)} for s in plan.steps]}
     for event in router_mod.iter_execution(
             dag or plan, budget=request_budget, cancel_event=cancel_event):
         if cancel_event.is_set():
@@ -1158,7 +1166,7 @@ def _stream_execution(plan, dag, report, request_budget, cancel_event, stream_re
             return event
         common = {"name": event.tool, "step_idx": event.step_idx, "total": len(plan.steps)}
         if event.kind == "step_start":
-            yield {"event": "tool_call", "args": event.args, **common}
+            yield {"event": "tool_call", "args": _visible_args(event.args), **common}
         elif event.kind == "step_skip":
             yield {"event": "tool_skip", "reason": event.reason, **common}
         elif event.kind == "step_done":
@@ -1208,6 +1216,13 @@ def _dispatch_render(
         exact = render_evidence(plan, results, question=question)
         if exact is not None:
             return exact, {"deterministic": True, "view_type": "evidence"}
+    if plan.intent == "learning_books" and "reader" in plan.entities.raw_misc:
+        # Fail closed. Never send a private ranking to a model on a missing
+        # or invalid corpus response.
+        return ("Не удалось проверить подборку по профилю. Попробуйте другой запрос."
+                if any("а" <= c <= "я" for c in question.lower()) else
+                "Could not verify the personalized selection. Try another request."), {
+                    "fallback_reason": "unverified_reader_data"}
     if results and not any(_has_useful_data(r) for r in results):
         # Build a synthetic exception so `_friendly_render_error` can
         # pick a human-readable lead. Prefer the first concrete tool
@@ -1741,7 +1756,7 @@ def ask(
     partial, stop_reason = _final_status(
         rr, request_budget, verdict, answer, render_meta)
     tool_calls = [
-        {"name": r.tool, "args": r.query,
+        {"name": r.tool, "args": _visible_args(r.query),
          "result_summary": _public_tool_summary(r),
          "ok": r.ok, "runtime_ms": r.runtime_ms}
         for r in executed
@@ -1993,7 +2008,7 @@ def ask_stream(
         })
         yield {"event": "answer", "text": ""}
         yield {"event": "done", "tool_calls":
-               [{"name": r.tool, "args": r.query, "ok": r.ok,
+               [{"name": r.tool, "args": _visible_args(r.query), "ok": r.ok,
                  "result_summary": _public_tool_summary(r)}
                 for r in executed],
                "iterations": len(executed),
@@ -2160,7 +2175,7 @@ def ask_stream(
            "summary": verdict.public_summary}
     yield {"event": "answer", "text": answer}
     yield {"event": "done", "tool_calls":
-           [{"name": r.tool, "args": r.query, "ok": r.ok,
+           [{"name": r.tool, "args": _visible_args(r.query), "ok": r.ok,
              "result_summary": _public_tool_summary(r)}
             for r in executed],
            "iterations": len(executed),

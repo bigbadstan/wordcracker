@@ -107,6 +107,11 @@ export const useChat = create<ChatState>((set, get) => ({
     // after Stop or activating another result. Editing starts a new query.
     const notebook = globalThis.WCAccount?.model;
     const prior = q === undefined && !operation ? get().retry : null;
+    if (prior?.research?.action === "reader") {
+      set({ retry:null, question:"", status:"idle",
+            error:"Откройте профиль и запросите подборку заново с текущими настройками." });
+      return;
+    }
     const source = prior?.research?.source;
     if (source && !notebook?.get().items.some(item => item.id === source.id)) {
       set({ retry:null, question:"", status:"idle",
@@ -114,7 +119,7 @@ export const useChat = create<ChatState>((set, get) => ({
       return;
     }
     const retry: Retry = prior ?? {
-      research: notebook ? {...notebook.context(), ...structuredClone(operation)} : undefined
+      research: notebook ? {...notebook.context(question, operation), ...structuredClone(operation)} : undefined
     };
     const {research} = retry;
     controller?.abort();

@@ -270,7 +270,10 @@ def dispatch(name: str, args: dict | None = None, *, budget=None) -> ToolResult:
         return _dispatch_legacy(name, args, budget=budget)
     args = _coerce_args(spec, args)
 
-    if spec.cacheable:
+    # Do not put a personal list of read editions in the shared tool cache.
+    # Reusable, per-edition readability scores remain cacheable.
+    use_cache = spec.cacheable and "exclude_pg_ids" not in args
+    if use_cache:
         try:
             from scripts.v2 import cache as _cache
             cached = _cache.cache_get(name, args,
@@ -323,7 +326,7 @@ def dispatch(name: str, args: dict | None = None, *, budget=None) -> ToolResult:
     if not result.tool:
         result.tool = name
 
-    if spec.cacheable and result.ok:
+    if use_cache and result.ok:
         try:
             from scripts.v2 import cache as _cache
             _cache.cache_put(name, args, result,

@@ -199,6 +199,11 @@ def _plan_learning_books(e: Entities) -> QueryPlan:
     # Only one pool can inject pg_id@rank into the dependent steps.
     steps = [_ranked_books_step(e, _LEARNING_BOOKS_POOL, per_author=False)]
     steps[0].args["for_reading"] = True
+    reader = (e.raw_misc or {}).get("reader")
+    if reader is not None and reader["read"]:
+        # Only edition IDs affect retrieval. Word lists are used locally at
+        # render time, never as tool arguments or annotation/cache inputs.
+        steps[0].args["exclude_pg_ids"] = sorted(set(reader["read"]))
     for rank in range(_LEARNING_BOOKS_POOL):
         steps.append(PlanStep(
             tool="book_readability", args={},
@@ -206,6 +211,11 @@ def _plan_learning_books(e: Entities) -> QueryPlan:
             optional=True,
         ))
 
+    if reader is not None:
+        return QueryPlan(
+            intent="learning_books", entities=e, steps=steps, expected_cost="heavy",
+            explain="Personal reading suggestions from unread editions and sampled readability.",
+        )
     if cefr and cefr in _CEFR_BANDS:
         target = (f"уровень {cefr}: подходящими считай книги с "
                   f"cefr_heuristic из {{{', '.join(_CEFR_BANDS[cefr])}}}")

@@ -346,7 +346,7 @@ function renderAnswer(element, text) {
 }
 const workspace = WCResearch.mount(document.getElementById("research"), {
   theme:"dark", model:notebook, render:renderAnswer,
-  send:(question, action, params) => submit(question, {...notebook.context(), action, params}),
+  send:(question, action, params) => submit(question, {...notebook.context(question, {action, params}), action, params}),
 });
 const HKEY = 'wordcracker_chat_history_v1';
 // Keep a larger local transcript, but measure each wire request in UTF-8
@@ -498,7 +498,9 @@ function renderError(msg, retryText, context, payload) {
   txt.textContent = msg;
   div.appendChild(txt);
   // v2.5 demo polish: errors get a retry button. Same query, fresh request.
-  if (retryText) {
+  if (context?.action === "reader") {
+    txt.textContent += " Откройте профиль и запросите подборку заново с текущими настройками.";
+  } else if (retryText) {
     const retry = document.createElement('button');
     retry.className = 'retry-scope';
     retry.type = 'button';
@@ -517,7 +519,7 @@ function renderError(msg, retryText, context, payload) {
   log.scrollTop = log.scrollHeight;
 }
 
-async function submit(text, context = notebook.context(), payload) {
+async function submit(text, context = notebook.context(text), payload) {
   if (send.disabled || WCAccount.signal.aborted) return;
   hideSuggestionsOnSubmit();
   const history = loadHistory();

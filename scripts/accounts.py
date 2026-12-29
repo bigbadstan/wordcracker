@@ -349,8 +349,11 @@ def _save(db, subject, body):
     from scripts.v2.planner.research import validate
     items, lists = state.get("items"), state.get("collections")
     if (not isinstance(items, list) or len(items) > 150 or not isinstance(lists, list)
-            or len(lists) > 50 or set(state) != {"activeId", "items", "collections", "selected"}):
+            or len(lists) > 50 or set(state) - {"reader"} != {"activeId", "items", "collections", "selected"}):
         raise Denied(400)
+    if "reader" in state:
+        from scripts.v2.planner.research import validate_reader_settings
+        validate_reader_settings(state["reader"])
     seen, parents, titles = set(), set(), set()
     active = None
     for item in items:

@@ -16,6 +16,8 @@
     arrow: "M4 12h16m-6-6 6 6-6 6",
     edit: "M4 20l4-1L20 7l-3-3L5 16Zm10-13 3 3",
     account: "M12 3a4 4 0 1 0 0 8 4 4 0 1 0 0-8M4 21a8 7 0 0 1 16 0",
+    reader: "M15 6a3 3 0 1 1-6 0 3 3 0 0 1 6 0M3 10q5 0 9 3 4-3 9-3v9q-5 0-9 3-4-3-9-3ZM12 13v9",
+    words: "M3 5h18v12H9l-4 4v-4H3ZM7 9h10M7 13h6",
     device: "M3 5h18v12H3Zm6 16h6m-3-4v4",
   };
   const labels = {
@@ -71,6 +73,7 @@
     const s = item.scope || {};
     const tags = [];
     if (labels[item.action]) tags.push(labels[item.action]);
+    if (item.action === "reader") tags.push("По профилю");
     if (item.kind === "collection") tags.push("Подборка");
     const name = author(s);
     if (name) tags.push(name);
@@ -103,7 +106,7 @@
 
     let state = model.get();
     let locked = false, expanded = !!state.activeId, folded = false;
-    let message = "", disposePreview, modalStatus, anchor = -1;
+    let message = "", disposePreview, modalStatus, refreshReader, anchor = -1;
     const active = () => state.items.find(item => item.id === state.activeId);
     const itemNo = id => state.items.findIndex(item => item.id === id) + 1;
     const source = item => item.question || labels[item.action] || "Результат";
@@ -129,10 +132,13 @@
     }
 
     function close() {
+      refreshReader = null;
+      const returnToReader = modal.open && !!modal.querySelector(".wr-reader");
       if (modal.open) modal.close();
       releasePreview();
       modal.replaceChildren();
       modalStatus = null;
+      if (returnToReader) panel.querySelector(".wr-reader-open")?.focus({preventScroll:true});
     }
     modal.addEventListener("cancel", event => { event.preventDefault(); close(); });
     modal.addEventListener("click", event => {
@@ -144,6 +150,7 @@
 
     function open(title, build, back, wide = false) {
       if (locked) return;
+      refreshReader = null;
       releasePreview();
       modal.classList.toggle("wr-wide", wide);
       modal.setAttribute("aria-label", title);
@@ -364,6 +371,267 @@
       }, () => collections());
     }
 
+    // Profile controls write through the same notebook as both clients.
+    // Filter choices and UI state live only for this open dialog.
+    function reader() {
+      let preferred, last, wordOrder = [], bookOrder = [], search = "", shown = 30;
+      const parts = {words:true, books:true, help:false};
+      const selectedWords = () => [...new Set(state.selected.map(word => word.replace(/’/g, "'")))];
+      const test = (el, id) => {
+        el.dataset.testid = "reader-" + id;
+        return el;
+      };
+      const preserve = (order, values) => {
+        const remaining = new Set(values);
+        return [...order.filter(key => remaining.delete(key)), ...remaining];
+      };
+      const select = (label, id, items, value) => {
+        const wrap = node("label", "wr-field");
+        const input = test(node("select"), id);
+        for (const [key, title] of items) {
+          const option = node("option", null, title);
+          option.value = key;
+          input.append(option);
+        }
+        input.value = value;
+        wrap.append(node("span", null, label), input);
+        return wrap;
+      };
+      const section = (id, glyph, label, detail) => {
+        const group = test(node("details", "wr-reader-section wr-reader-group-" + id), id);
+        const header = node("summary");
+        header.append(icon(glyph), node("strong", null, label), node("small", null, detail), icon("down"));
+        group.append(header);
+        group.open = parts[id];
+        group.ontoggle = () => { if (group.isConnected) parts[id] = group.open; };
+        return group;
+      };
+
+      function confirmReader(reset) {
+        const back = () => show();
+        open(reset ? "Сбросить профиль?" : "Отключить профиль?", body => {
+          body.append(node("p", null, reset
+            ? "Ручной уровень и все отметки знакомых слов и прочитанных книг будут удалены. Профиль отключится. История и подборки останутся."
+            : "Подбор по профилю отключится. Автоматические подсказки скроются. Ручной уровень, отметки, история и подборки сохранятся."));
+          const row = node("div", "wr-row");
+          row.append(button("Отмена", back), test(button(reset ? "Сбросить" : "Отключить", () => {
+            if (!change(() => reset ? model.resetReader() : model.setReader({enabled:false}), "")) return;
+            preferred = undefined;
+            search = "";
+            shown = 30;
+            show();
+            announce(state.notice || (reset ? "Профиль сброшен и отключён." : "Профиль отключён."));
+          }, "wr-danger"), "confirm"));
+          body.append(row);
+        }, back);
+      }
+
+      function suggestions(r) {
+        const card = node("div", "wr-reader-suggest");
+        if (!r.enabled) {
+          card.append(node("strong", null, "Профиль отключён"),
+            node("p", null, "Включите профиль, чтобы подбирать книги по уровню и интересам. История и подборки доступны отдельно."),
+            test(button("Включить профиль", () => change(() => model.setReader({enabled:true}),
+              "Профиль включён."), "wr-primary", "reader"), "enabled"));
+          return card;
+        }
+        const level = select("Уровень CEFR", "level", [
+          ["", r.inferredLevel ? "Авто · " + r.inferredLevel : "Авто"],
+          ...["A1","A2","B1","B2","C1","C2"].map(v => [v,v])
+        ], r.chosenLevel);
+        const levels = level.querySelector("select");
+        levels.onchange = () => {
+          if (!change(() => model.setReader({level:levels.value}), "Уровень обновлён."))
+            levels.value = model.reader().chosenLevel;
+        };
+        if (preferred === undefined) preferred = r.authors[0]?.name || "";
+        if (!r.authors.some(a => a.name === preferred)) preferred = "";
+        const authors = select("Автор", "author", [
+          ["", "Любой автор"], ...r.authors.map(a => [a.name, a.name + " · " + a.count])
+        ], preferred);
+        const names = authors.querySelector("select");
+        names.onchange = () => { preferred = names.value; };
+        const recommend = test(button("Подобрать книги", () => {
+          if (locked) return;
+          const fresh = model.reader();
+          const target = fresh.authors.find(a => a.name === names.value) || null;
+          if (names.value && !target) return announce("Список авторов изменился. Выберите автора ещё раз.");
+          const op = model.readerRequest(target);
+          if (!op) return announce("Включите профиль и выберите уровень CEFR.");
+          close();
+          announce();
+          send("Подбери книги по моему профилю" + (target ? " · " + target.name : ""), op.action, op.params);
+        }, "wr-primary", "arrow"), "recommend");
+        recommend.disabled = !r.level;
+        const controls = node("div", "wr-reader-controls");
+        controls.append(level, authors, recommend);
+        const hint = !r.level ? "Выберите уровень, чтобы получить рекомендации."
+          : r.chosenLevel ? "Уровень задан вручную. «Авто» использует историю запросов."
+          : r.level + " — из последнего запроса на подбор книг.";
+        card.append(controls, node("p", null, hint));
+        return card;
+      }
+
+      function vocabulary(r, selected) {
+        const known = new Set(r.known);
+        const group = section("words", "words", "Слова", "Знаю · " + known.size);
+        const list = node("div", "wr-reader-items");
+        list.setAttribute("role", "group");
+        list.setAttribute("aria-label", "Знакомые слова");
+        wordOrder = preserve(wordOrder, [...selected, ...r.focus, ...known]);
+        const line = node("div", "wr-row wr-reader-legend");
+        if (selected.length) {
+          const all = selected.every(w => known.has(w));
+          const bulk = button((all ? "Снять отметки" : "Знаю выбранные") + " · " + selected.length, () => {
+            if (selectedWords().join("\n") !== selected.join("\n")) return announce("Выбор изменился.");
+            change(() => model.markKnown(selected, !all), all ? "Отметки сняты." : "Выбранные слова отмечены знакомыми.");
+          }, "wr-save", all ? "close" : "check");
+          line.append(test(bulk, "known-selected"));
+        }
+        line.append(node("p", null, wordOrder.length ? "Нажмите на знакомые слова."
+          : r.enabled ? "Выделите слова в результатах или сохраните подборку." : "Нет знакомых слов."));
+        group.append(line);
+        for (const word of wordOrder) {
+          const marked = known.has(word);
+          const chip = test(button(word, () => change(() => model.markKnown([word], !marked),
+            marked ? "Отметка снята." : "Слово отмечено знакомым."), "wr-chip", marked ? "check" : ""), "word");
+          chip.setAttribute("aria-pressed", String(marked));
+          chip.dataset.readerWord = word;
+          list.append(chip);
+        }
+        if (wordOrder.length) group.append(list);
+        return group;
+      }
+
+      function library(r) {
+        const read = new Set(r.read);
+        const books = new Map(r.books.map(b => [b.id, b]));
+        const group = section("books", "read", "Книги", "Прочитано · " + read.size);
+        const list = node("div", "wr-reader-items wr-reader-books");
+        if (!bookOrder.length && active()?.action === "reader") {
+          for (const t of active().tables || []) {
+            const index = t.columns.findIndex(c => c === "pg_id" || c === "id");
+            if (index >= 0) for (const row of t.rows) {
+              if (books.has(row[index])) bookOrder.push(row[index]);
+            }
+          }
+        }
+        bookOrder = preserve(bookOrder, [...books.keys(), ...read]);
+        if (!bookOrder.length) {
+          group.append(node("p", null, r.enabled ? "Здесь появятся книги из запросов и рекомендаций." : "Нет прочитанных книг."));
+          return group;
+        }
+        function entry(id) {
+          const book = books.get(id);
+          const marked = read.has(id);
+          const title = book?.title || id;
+          const line = node("div", "wr-entry");
+          const text = node("div", "wr-grow");
+          const meta = [title !== id && id, book?.count ? "Запросов · " + book.count : title !== id && "Из таблицы"];
+          text.append(node("strong", null, title), node("small", null, meta.filter(Boolean).join(" · ")));
+          const mark = test(button(marked ? "Прочитано" : "Отметить", () =>
+            change(() => model.markRead(id, !marked), marked ? "Отметка снята." : "Книга отмечена прочитанной."),
+          marked ? "wr-save" : "", marked ? "check" : ""), "book");
+          mark.dataset.readerBook = id;
+          mark.setAttribute("aria-pressed", String(marked));
+          mark.setAttribute("aria-label", (marked ? "Прочитано · " : "Отметить прочитанной · ") + title);
+          line.append(text, mark);
+          return line;
+        }
+        function display() {
+          const q = search.toLowerCase().trim();
+          const matches = q ? bookOrder.filter(id =>
+            (id + " " + (books.get(id)?.title || "")).toLowerCase().includes(q)) : bookOrder;
+          list.replaceChildren(...matches.slice(0, shown).map(entry));
+          if (!matches.length) list.append(node("p", null, "Книг по этому запросу нет."));
+          if (matches.length > shown) {
+            list.append(test(button("Показать ещё · " + (matches.length - shown), () => {
+              const start = shown;
+              shown += 30;
+              display();
+              list.children[start].querySelector("button").focus();
+            }, "wr-subtle", "down"), "more"));
+          }
+        }
+        if (bookOrder.length > 8) {
+          const input = test(field(group, "Поиск книг", "Название или номер PG"), "search");
+          input.type = "search";
+          input.value = search;
+          input.oninput = () => {
+            search = input.value;
+            shown = 30;
+            display();
+            list.scrollTop = 0;
+          };
+        } else {
+          search = "";
+        }
+        display();
+        group.append(list);
+        return group;
+      }
+
+      function show() {
+        open("Профиль читателя", body => {
+          body.classList.add("wr-reader");
+          last = null;
+          refreshReader = () => {
+            const r = model.reader();
+            const selected = r.enabled ? selectedWords() : [];
+            // A remote acknowledgement must not reset a filter, collapse
+            // a section or interrupt keyboard input in a native select.
+            const signature = JSON.stringify([r, selected, storage()]);
+            if (signature === last) return;
+            last = signature;
+            const focus = body.contains(document.activeElement) ? document.activeElement : null;
+            const top = body.scrollTop;
+            const scroll = [...body.querySelectorAll(".wr-reader-items")].map(el => [el.parentNode.dataset.testid, el.scrollTop]);
+            const help = section("help", "notebook", "Откуда данные", "");
+            help.append(node("p", null, "Автоуровень берётся из последнего запроса с уровнем CEFR для подбора книг. Это не оценка ваших знаний."),
+              node("p", null, "Темы и авторы отражают отдельные запросы. Повторные действия с результатом не увеличивают счётчик. В списке книг есть и издания из таблиц."),
+              node("p", null, "Для изучения показываем до 30 слов сначала из подборок, затем из разбора лексики. В рекомендациях считаем точные совпадения во фрагменте книги."),
+              node("p", null, "Только вы отмечаете знакомые слова и прочитанные книги. Можно отметить до 200 слов и 100 книг. " + storageHelp()));
+            body.replaceChildren(suggestions(r));
+            if (r.enabled) {
+              const interests = node("div", "wr-reader-interests");
+              if (r.topics.length) {
+                interests.append(node("strong", null, "Темы"));
+                for (const t of r.topics) interests.append(node("span", null, t.name + " · " + t.count));
+              }
+              if (r.results || r.saved)
+                help.querySelector("summary small").textContent = "Результатов · " + r.results + " / Слов в подборках · " + r.saved;
+              if (interests.childElementCount) body.append(interests);
+            }
+            const words = vocabulary(r, selected);
+            const books = library(r);
+            if (active()?.action === "reader" && !selected.length) body.append(books, words);
+            else body.append(words, books);
+            const footer = node("div", "wr-row wr-reader-footer");
+            footer.append(node("small", "wr-grow", storage()));
+            if (r.enabled)
+              footer.append(test(button("Отключить", () => confirmReader(false), "wr-subtle"), "enabled"));
+            footer.append(test(button("Сбросить", () => confirmReader(true), "wr-danger"), "reset"));
+            body.append(help, footer);
+            if (focus?.dataset.testid) {
+              const target = [...body.querySelectorAll("select, button, input")].find(el =>
+                el.dataset.testid === focus.dataset.testid && el.dataset.readerWord === focus.dataset.readerWord &&
+                el.dataset.readerBook === focus.dataset.readerBook);
+              target?.focus({preventScroll:true});
+              if (target?.type === "search") target.setSelectionRange(focus.selectionStart, focus.selectionEnd);
+            }
+            for (const [key, y] of scroll) {
+              const list = body.querySelector('[data-testid="' + key + '"] .wr-reader-items');
+              if (list) list.scrollTop = y;
+            }
+            body.scrollTop = top;
+          };
+          refreshReader();
+        });
+        announce();
+      }
+      show();
+    }
+
     function request(action) {
       const item = active();
       const words = chosen();
@@ -535,7 +803,16 @@
       const local = node("span", "wr-local");
       local.append(icon(state.remote ? "account" : "device"), node("span", null, storage()));
       local.title = storageHelp();
-      top.append(title, local, shelf, saved, collapse);
+      top.append(title, local, shelf, saved);
+      if (typeof model.reader === "function") {
+        const entry = button("Профиль", () => reader(), "wr-reader-open", "reader");
+        entry.dataset.testid = "reader-open";
+        entry.title = "Профиль читателя";
+        entry.setAttribute("aria-haspopup", "dialog");
+        entry.disabled = locked;
+        top.append(entry);
+      }
+      top.append(collapse);
       panel.replaceChildren(top);
       if (!expanded) return;
       const body = node("fieldset", "wr-body");
@@ -561,7 +838,11 @@
           body.append(scope);
         }
         if (item.words.length) wordPanel(item, body);
-        else body.append(node("p", null, "Уточните запрос в чате, чтобы продолжить с этими условиями."));
+        else if (item.action === "reader" && typeof model.reader === "function") {
+          const row = node("div", "wr-row");
+          row.append(button("Отметить прочитанные книги", reader, "wr-save", "read"));
+          body.append(row);
+        } else body.append(node("p", null, "Уточните запрос в чате, чтобы продолжить с этими условиями."));
       } else {
         body.append(node("p", null, state.items.length
           ? "Контекст снят. Выберите прошлый результат или откройте подборку."
@@ -585,6 +866,7 @@
         for (const old of panel.querySelectorAll(".wr-chips, .wr-body")) old.scrollTop = 0;
       }
       draw();
+      refreshReader?.();
       if (index >= 0 && before === state.activeId)
         panel.querySelectorAll("button")[index]?.focus({preventScroll:true});
       announce();
