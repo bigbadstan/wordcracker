@@ -530,11 +530,11 @@ class CacheKey_WrapperVersionInvalidation(unittest.TestCase):
         `test_wrapper_version_format_invariant` below, so format drift
         is caught regardless of which alpha touched the wrapper."""
         from scripts.v2.tool_registry import REGISTRY
-        # alpha4 + E22 (lang-on-query side of hybrid_search)
+        # RRF now keeps the winning chunk and filters before taking top k.
         self.assertEqual(REGISTRY["hybrid_search"].wrapper_version,
-                          "v6-e22-lang-query-fix")
-        # B100 title enrichment in lexical_search
-        self.assertEqual(REGISTRY["lexical_search"].wrapper_version, "v2-titles")
+                          "v7-rrf-scope")
+        # Changing the topic snippet algorithm invalidates prior matches.
+        self.assertEqual(REGISTRY["lexical_search"].wrapper_version, "v3-topic-snippets")
         # W-14 follow-up (Phase 5 P2, 2026-05-24) — META blocklist
         # moved pre-truncate. Cached results from v4 could carry a META-
         # only topN when v1 ranked META above fiction (the Дракула case);

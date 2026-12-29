@@ -16,6 +16,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
+from scripts.v2.patterns.registry import (
+    BOOK_COUNT_RE, BOOK_LANGUAGE_RE, BOOK_ORIGIN_RE, EXPLICIT_TEXT_LANGUAGE_RE, LANGUAGE_ONLY_RE,
+    WORD_NEIGHBOURS_RE, WORD_SENTENCE_RE,
+)
+
 
 # Canonical author aliases — TWO layers (Sprint 16 / v3.0):
 #
@@ -54,9 +59,9 @@ AUTHOR_ALIASES_CURATED: dict[str, str] = {
     "вудхаус":          "^Wodehouse,",
     "лавкрафт":         "^Lovecraft,",
     "lovecraft":        "^Lovecraft,",
-    "уайльд":           "^Wilde,",
-    "уайлд":            "^Wilde,",
-    "wilde":            "^Wilde,",
+    "уайльд":           "^Wilde, Oscar$",
+    "уайлд":            "^Wilde, Oscar$",
+    "wilde":            "^Wilde, Oscar$",
     "толкин":           "^Tolkien,",
     "толкиен":          "^Tolkien,",
     "tolkien":          "^Tolkien,",
@@ -106,8 +111,8 @@ AUTHOR_ALIASES_CURATED: dict[str, str] = {
     "конрада":          "^Conrad,",
     "уэллс":            "^Wells,",
     "h. g. wells":      "^Wells,",
-    "уайлд":            "^Wilde,",
-    "уайлда":           "^Wilde,",
+    "уайлд":            "^Wilde, Oscar$",
+    "уайлда":           "^Wilde, Oscar$",
     "морриса":          "^Morris,",
     "льюис кэрролл":    "^Carroll,",
     "кэрролл":          "^Carroll,",
@@ -269,10 +274,10 @@ AUTHOR_ALIASES_CURATED: dict[str, str] = {
     "yeats":            "^Yeats,",
     "w. b. yeats":      "^Yeats,",
     "йейтс":            "^Yeats,",
-    "shaw":             "^Shaw, George",        # George Bernard Shaw
-    "bernard shaw":     "^Shaw, George",
-    "шоу":              "^Shaw, George",
-    "бернард шоу":      "^Shaw, George",
+    "shaw":             "^Shaw, Bernard$",      # PG catalogue form of George Bernard Shaw
+    "bernard shaw":     "^Shaw, Bernard$",
+    "шоу":              "^Shaw, Bernard$",
+    "бернард шоу":      "^Shaw, Bernard$",
     "gaskell":          "^Gaskell,",            # Elizabeth Gaskell
     "elizabeth gaskell": "^Gaskell,",
     "гаскелл":          "^Gaskell,",
@@ -517,16 +522,16 @@ KNOWN_BOOKS: dict[str, tuple[str, str]] = {
 
 
 COUNTRY_ALIASES: dict[str, str] = {
-    # Sprint 19+ — added «английск» (Stan «английских авторов XIX века»
-    # caught no country signal because only «английский» = «English (lang)»
-    # was in the dict, not «английский (Brit. nation)»). Both senses map
-    # to GB in our corpus context (English-language ≈ British in SPGC).
+    # «английские авторы» denotes origin. Language-only phrases are
+    # removed in _find_country before consulting these legacy aliases.
     "британск": "GB", "british": "GB", "англия": "GB", "english": "GB",
     "uk": "GB", "брит": "GB", "английск": "GB",
     "американск": "US", "american": "US", "американ": "US", "usa": "US", "ame": "US", "amer": "US",
+    "сша": "US",
     "русск": "RU", "russian": "RU", "russia": "RU",
     "французск": "FR", "french": "FR", "франция": "FR",
     "немецк": "DE", "german": "DE", "germany": "DE",
+    "испанск": "ES", "spanish": "ES", "итальянск": "IT", "italian": "IT",
 }
 
 
@@ -611,6 +616,7 @@ class Entities:
     # Carolyn. Asking is the honest answer.
     author_clarify_candidates: list[dict] = field(default_factory=list)
     raw_misc: dict = field(default_factory=dict)
+    cefr: str | None = None  # retain B1 vs B2 across reading refinements
 
 
 # ---------- author extraction ----------
@@ -1192,6 +1198,11 @@ _WORD_STOPWORDS = {
 
 
 def _find_word(text: str) -> str | None:
+    # In «слова стоят рядом со sea» the generic word trigger captures
+    # the verb. The object of «рядом с» is the actual collocation target.
+    m = WORD_NEIGHBOURS_RE.search(text)
+    if m:
+        return m.group("word").lower()
     m = _WORD_QUOTED.search(text)
     if m:
         # Pick the first non-None capture group across all quote-pair alternatives.
@@ -1285,7 +1296,11 @@ def _find_country(text: str) -> str | None:
     Cyrillic stems (русск, немецк, ...) still substring-match because they
     cover natural Russian morphology (немецк-ий/-ого/-ому/-ом/-их/-ие).
     """
-    s = text.lower()
+    # A bare national-literature hint ("French novel") remains a country
+    # hint too. Only discard it when the author has a separate origin.
+    if BOOK_ORIGIN_RE.search(text):
+        text = BOOK_LANGUAGE_RE.sub(" ", text)
+    s = LANGUAGE_ONLY_RE.sub(" ", EXPLICIT_TEXT_LANGUAGE_RE.sub(" ", text)).lower()
     for k, v in COUNTRY_ALIASES.items():
         # Cyrillic / non-ASCII stem → keep substring match (covers Russian
         # declensions: русск-ий, русск-ого, etc.)
@@ -1412,6 +1427,9 @@ _NUMERAL_WORDS: dict[str, int] = {
     "thousand": 1000,
 }
 
+_BOOK_COUNTS = {"две": 2, "три": 3, "четыре": 4, "пять": 5, "шесть": 6,
+                "семь": 7, "восемь": 8, "девять": 9, "десять": 10}
+
 # Word-boundary regex for the numeral-word path. Longest-first so
 # «two hundred» wins over «two» alone. Allows one optional adjective
 # between numeral and noun («сто любимых слов», «fifty favorite words»).
@@ -1441,6 +1459,10 @@ def _find_top_n(text: str) -> int | None:
                     return min(max(n, 1), 1000)
                 except ValueError:
                     continue
+    books = BOOK_COUNT_RE.search(text)
+    if books:
+        count = books.group(1).lower()
+        return int(count) if count.isdigit() else _BOOK_COUNTS[count]
     m2 = _NUMERAL_WORD_RE.search(text)
     if m2:
         key = m2.group(1).lower()
@@ -1574,6 +1596,14 @@ def extract(text: str) -> Entities:
     # which strip preserves; but if a trigger sits ONLY in the
     # preamble, that's the user's fault for ambiguous phrasing).
     text = _strip_roleplay_preamble(text)
+    # A quoted usage example is neither a title nor a search scope.
+    # Extract it before looking up books and author aliases in the text.
+    example = WORD_SENTENCE_RE.fullmatch(text)
+    if example:
+        sentence = example["sentence"].strip().removesuffix("?").strip(" \"'«»“”")
+        if sentence:
+            return Entities(word=example["word"].lower(),
+                            raw_misc={"raw_text": text, "usage_example": sentence})
 
     author_hits = _find_authors(text)
     primary_author = author_hits[0] if author_hits else (None, None)
@@ -1604,7 +1634,11 @@ def extract(text: str) -> Entities:
     # word regex hijacked. Q19 «"Alice's Adventures in Wonderland"» used to
     # yield word="alice"; we want None so the planner picks a default.
     if word and book_title and word.lower() in book_title.lower():
-        word = None
+        # The quoted span may be the edition, while the search term is
+        # unquoted («примеры слова blood в “Дракуле”»).
+        word = _find_word(_WORD_QUOTED.sub(" ", text))
+        if word and word in book_title.lower():
+            word = None
 
     # Sprint 19+ — capture long quoted passage for attribution. Stan
     # 2026-05-19: «угадай автора отрывка "the fog came pouring in..."»
@@ -1701,6 +1735,7 @@ def extract(text: str) -> Entities:
             except Exception:
                 author_clarify_candidates = []
 
+    cefr_match = _LEVEL_RE.search(text)
     return Entities(
         author_regex=primary_regex_override or primary_author[1],
         author_label=primary_author[0],
@@ -1710,6 +1745,7 @@ def extract(text: str) -> Entities:
         year_from=year_from,
         year_to=year_to,
         country=_find_country(text),
+        cefr=cefr_match.group(1).upper() if cefr_match else None,
         level=_find_level(text),
         emotion=_find_emotion(text),
         etymology_family=_find_etymology(text),
@@ -1795,6 +1831,10 @@ def _find_lang_hint(text: str) -> str | None:
     """
     if not text:
         return None
+    # An explicit language beats the nationality of an author mentioned first.
+    explicit = EXPLICIT_TEXT_LANGUAGE_RE.search(text) or BOOK_LANGUAGE_RE.search(text)
+    if explicit:
+        return explicit.lastgroup
     for pat, lang in _LANG_HINT_PATTERNS:
         if pat.search(text):
             return lang
@@ -1802,10 +1842,10 @@ def _find_lang_hint(text: str) -> str | None:
 
 
 _EXCLUDE_ARCHAIC_PATTERNS = re.compile(
-    r"\bбез\s+архаизм\w*|"
+    r"\b(?:без|не\s+содержащ\w+|не\s+содержат|исключая)\s+"
+    r"[«“\"']?(?:архаизм\w*|архаичн\w+)\b|"
     r"\bне\s+архаичн\w+|"
-    r"\bno\s+archaic|"
-    r"\bexclude\s+archaic|"
+    r"\b(?:no|without|exclude|excluding)\s+[«“\"']?(?:archaic|archaisms?)\b|"
     r"\bсовременн\w+\s+язык|"
     r"\bmodern\s+(?:english|language)",
     re.IGNORECASE,

@@ -23,6 +23,8 @@ export interface ToolTraceItem {
   args: Record<string, unknown>;
   elapsed: number | null;
   ok: boolean | null;
+  step_idx?: number;
+  total?: number;
 }
 
 export type StopReason = "complete" | "max_iterations" | "tool_error";
@@ -35,6 +37,7 @@ export interface DoneEnvelope {
   tool_trace: ToolTraceItem[];
   data_only: boolean;
   stop_reason: StopReason;
+  partial?: boolean;
 }
 
 export interface SseFrame {

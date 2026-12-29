@@ -27,6 +27,7 @@ from scripts.v2.patterns.cases import (
     CANONICAL_FORMAT_POSITIVES,
     NON_FIRST_NAME_NEGATIVES,
     NON_FIRST_NAME_POSITIVES,
+    READING_CASES,
 )
 
 
@@ -84,6 +85,105 @@ CANONICAL_FORMAT_RE = re.compile(
 )
 
 
+# Keep targets anchored to an actual reading question. A CEFR letter by
+# itself also occurs in vocabulary and readability requests.
+_READ_QUESTION = (
+    r"(?:(?:что|какие\s+книги)\s+(?:(?:мне|можно|стоит|лучше|нам)\s+){0,2}(?:по)?читать"
+    r"|(?:хочу|посоветуешь|посоветуете)\s+почитать"
+    r"|what\s+(?:(?:can|should|could)\s+(?:i|we)|to)\s+read)"
+)
+BOOK_SIGNATURE_POS_RE = re.compile(
+    r"\b(?:прилагательн\w+|существительн\w+|глагол\w*|наречи\w*|слова)\s+"
+    r"характерны\s+для\s+(?:(?:книги|романа|повести)\s+)?"
+    r"(?:«[^»]+»|\"[^\"]+\"|“[^”]+”|(?-i:[A-Z][a-z]+(?:\s+(?:[A-Z][a-z]+|of|the|and)){2,}))", re.I,
+)
+READING_LEVEL_RE = re.compile(
+    rf"\b{_READ_QUESTION}\b.{{0,65}}\b[abc][12]\b|"
+    rf"\b[abc][12]\b.{{0,65}}\b{_READ_QUESTION}\b|"
+    r"\b(?:книги|романы)\s+(?:на\s+\w+(?:\s+языке)?\s+)?"
+    r"(?:подойдут\s+)?для\s+(?:уровн\w+\s+)?[abc][12]\b|"
+    r"\b(?:книги|романы)\s+на\s+\w+(?:\s+языке)?\s+[abc][12]\b|"
+    r"\b(?:books|novels)\s+(?:in\s+\w+\s+)?for\s+(?:level\s+)?[abc][12]\b|"
+    r"\b(?:книги|романы|книг)\s+\w+\s+(?:авторов|писателей)\s+"
+    r"(?:для|на|с)\s+(?:уровн\w+\s+)?[abc][12]\b", re.I,
+)
+READING_CORRECTION_RE = re.compile(
+    r"^\s*(?:(?:не|нет)[,\s]+)?(?:именно|только|лучше)\s+"
+    r"(?:книг[иу]|роман[ыа]?|произведения)\b|"
+    r"^\s*(?:а\s+)?(?:теперь|сейчас|now)\s+(?:(?:для|for)\s+)?"
+    r"(?:[abc][12]|(?:только\s+)?\w+ских(?:\s+авторов)?)\s*[.!?]*\s*$", re.I,
+)
+POS_CORRECTION_RE = re.compile(
+    r"^\s*(?:а\s+)?(?:теперь\s+)?(?:прилагательные|существительные|глаголы|наречия)"
+    r"\s*[.!?]*\s*$", re.I,
+)
+WORD_NEIGHBOURS_RE = re.compile(
+    r"\bслова\s+(?:(?:стоят|встречаются|идут|находятся|обычно|часто|чаще(?:\s+всего)?)\s+){0,3}"
+    r"рядом\s+со?\s+(?!словами\b)(?:словом\s+)?"
+    r"[\"'«“‘]?(?P<word>[a-zа-яё-]{2,30})\b", re.I,
+)
+WORD_SENTENCE_RE = re.compile(
+    r"^\s*(?:что\s+значит|что\s+означает|значение\s+слова|what\s+does|meaning\s+of)\s+"
+    r"(?:(?:слово|the\s+word)\s+)?[\"'«“]?(?P<word>[a-zа-яё-]{2,30})[\"'»”]?\s+"
+    r"(?:mean\s+)?(?:в\s+(?:предложении|контексте)|in\s+(?:the\s+)?sentence)"
+    r"\s*:?\s+(?P<sentence>.+)$", re.I | re.S,
+)
+BOOK_LANGUAGE_RE = re.compile(
+    r"\b(?:(?P<en>английск\w+|english)|(?P<ru>русск\w+|russian)|"
+    r"(?P<fr>французск\w+|french)|(?P<de>немецк\w+|german)|"
+    r"(?P<es>испанск\w+|spanish)|(?P<it>итальянск\w+|italian))"
+    r"\s+(?:книг\w*|роман\w*|books?|novels?)\b", re.I,
+)
+BOOK_ORIGIN_RE = re.compile(
+    rf"{BOOK_LANGUAGE_RE.pattern}\s+(?:by\s+)?"
+    r"(?:\w+ск\w+|русских|british|american|english|french|russian|german|spanish|italian)"
+    r"\s+(?:авторов|писателей|authors?|writers?)\b", re.I,
+)
+LANGUAGE_ONLY_RE = re.compile(
+    r"\b(?:(?:[abc][12]|уровень|учу|изучаю|изучения|на|по)\s+"
+    r"(?:английск(?:ого|ий|ом|ому)|english)|"
+    r"(?:in|learning|learn|studying)\s+english|"
+    r"english\s+(?:learners?|level|language|books?|vocabulary|[abc][12]))\b", re.I,
+)
+EXPLICIT_TEXT_LANGUAGE_RE = re.compile(
+    r"\b(?:на|in)\s+(?:(?P<en>английском|english)|(?P<ru>русском|russian)|"
+    r"(?P<fr>французском|french)|(?P<de>немецком|german)|"
+    r"(?P<es>испанском|spanish)|(?P<it>итальянском|italian))\b", re.I,
+)
+
+
+def conflicting_book_languages(text: str) -> bool:
+    """Distinguish two exclusive language requirements from alternatives or origin."""
+    if not re.search(r"\b(?:книг\w*|роман\w*|books?|novels?)\b", text, re.I):
+        return False
+    previous = None
+    for current in EXPLICIT_TEXT_LANGUAGE_RE.finditer(text):
+        if not re.search(r"\b(?:только|only)\s+$", text[:current.start()], re.I):
+            continue
+        if (previous and previous.lastgroup != current.lastgroup
+                and re.fullmatch(r"\s*,?\s*(?:и|and)\s+(?:только|only)\s+",
+                                 text[previous.end():current.start()], re.I)):
+            return True
+        previous = current
+    return False
+
+
+BOOK_POPULARITY_RE = re.compile(
+    r"\bсам(?:ые|ых)\s+(?:популярн|скачиваем)\w*\s+книг(?:и)?\b", re.I,
+)
+BOOK_COUNT_RE = re.compile(
+    r"\b([1-9]\d?|две|три|четыре|пять|шесть|семь|восемь|девять|десять)\s+"
+    r"(?:(?:самые|самых)\s+)?(?:(?:популярн|скачиваем)\w*\s+)?книг(?:и)?\b", re.I,
+)
+WORD_TREND_RE = re.compile(
+    r"\bчастота\s+слова\b.{1,30}\bпо\s+(?:годам|десятилетиям|эпохам|периодам)\b|"
+    r"\b(?:(?:из)?менял[аи]сь|(?:из)?менил[аи]сь|меняется|динамик[ау])\s+"
+    r"частот[аыу]\s+слова\b|"
+    r"\bfrequency\s+of\s+(?:the\s+)?word\b.{1,45}\b"
+    r"(?:change\w*|over\s+time|\d{2}th\s+century)\b", re.I,
+)
+
+
 # ============================================================
 # Token-set definitions
 # ============================================================
@@ -120,6 +220,24 @@ NON_FIRST_NAME_TOKENS: frozenset[str] = frozenset({
 # ============================================================
 
 PATTERNS: dict[str, CompiledPattern] = {
+    **{
+        name: CompiledPattern(name, pattern, *READING_CASES[name])
+        for name, pattern in (
+            ("book_signature_pos", BOOK_SIGNATURE_POS_RE),
+            ("reading_level", READING_LEVEL_RE),
+            ("reading_correction", READING_CORRECTION_RE),
+            ("pos_correction", POS_CORRECTION_RE),
+            ("word_sentence", WORD_SENTENCE_RE),
+            ("word_neighbours", WORD_NEIGHBOURS_RE),
+            ("book_language", BOOK_LANGUAGE_RE),
+            ("book_origin", BOOK_ORIGIN_RE),
+            ("language_only", LANGUAGE_ONLY_RE),
+            ("explicit_text_language", EXPLICIT_TEXT_LANGUAGE_RE),
+            ("book_popularity", BOOK_POPULARITY_RE),
+            ("book_count", BOOK_COUNT_RE),
+            ("word_trend", WORD_TREND_RE),
+        )
+    },
     "canonical_format": CompiledPattern(
         name="canonical_format",
         pattern=CANONICAL_FORMAT_RE,

@@ -48,7 +48,7 @@ from scripts.v2.contracts.schemas import V1TopNgramsByBook
     requires=["book"],
     cost="medium",
     cacheable=True,
-    wrapper_version="v1",
+    wrapper_version="v2",
 )
 @v1_contract(v1_fn="scripts.rag_tools.top_ngrams_by_book",
              schema=V1TopNgramsByBook)

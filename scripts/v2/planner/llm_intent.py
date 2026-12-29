@@ -28,8 +28,8 @@ What this is NOT
 
 Cache
 =====
-Per-process LRU on `(text_lower_first_200chars)` → intent label.
-Same text in a session = no second LLM call.
+Each classifier has its own bounded in-process LRU, keyed on the model and
+the entire user message as sent, including the previous turn when used.
 
 Telemetry
 =========
@@ -40,7 +40,6 @@ rules over time.
 """
 from __future__ import annotations
 
-import json
 import logging
 import os
 import threading
@@ -50,6 +49,9 @@ from typing import Optional
 
 import requests
 
+from scripts.v2.llm_response import (
+    final_text, json_object, prior_excerpt, prompt_key, response_body,
+)
 from scripts.v2.planner.intent import INTENTS, IntentMatch
 from scripts.v2.planner.orch_format import orch_format, INTENT_SCHEMA
 
@@ -178,8 +180,19 @@ def _system_prompt() -> str:
     return _SYSTEM_PROMPT_CACHE
 
 
-def _cache_key(text: str) -> str:
-    return text.strip().lower()[:200]
+def _user_message(text: str, history: list[dict] | None) -> str:
+    """Build the context before lookup so identical follow-ups stay isolated."""
+    current = text.strip()
+    for msg in reversed(history or []):
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            continue
+        content = msg.get("content")
+        prior = content.strip() if isinstance(content, str) else ""
+        if prior and prior != current:
+            return (f"Предыдущая реплика пользователя: {prior_excerpt(prior, 200)}\n"
+                    f"Текущая реплика: {current}")
+        break
+    return current
 
 
 def classify_with_llm(text: str, history: list[dict] | None = None
@@ -196,25 +209,14 @@ def classify_with_llm(text: str, history: list[dict] | None = None
     if not text or not text.strip():
         return None
 
-    key = _cache_key(text)
+    user_msg = _user_message(text, history)
+    key = prompt_key(LLM_INTENT_MODEL, user_msg, host=OLLAMA_HOST, history=history)
     with _LOCK:
         cached = _CACHE.get(key)
         if cached is not None:
             _CACHE.move_to_end(key)
             return IntentMatch(label=cached, confidence=0.7,
                                 matched_pattern="llm-fallback-cached")
-
-    user_msg = text.strip()
-    if history:
-        for msg in reversed(history):
-            if isinstance(msg, dict) and msg.get("role") == "user":
-                prior = (msg.get("content") or "").strip()
-                if prior and prior != user_msg:
-                    user_msg = (
-                        f"Предыдущая реплика пользователя: {prior[:200]}\n"
-                        f"Текущая реплика: {user_msg}"
-                    )
-                break
 
     # Sprint 22+ alpha5 — Token Budget. Intent classification has
     # minimal payload (system prompt ~3k tok + short user message)
@@ -246,16 +248,15 @@ def classify_with_llm(text: str, history: list[dict] | None = None
         r = requests.post(f"{OLLAMA_HOST}/api/chat", json=payload,
                           timeout=LLM_INTENT_TIMEOUT)
         r.raise_for_status()
-        resp = r.json()
-        content = ((resp.get("message") or {}).get("content") or "").strip()
+        resp = response_body(r)
+        content = final_text(resp)
     except Exception as e:
         log.warning("llm_intent classify failed: %s", e)
         return None
 
     label = _parse_label(content)
     if label is None:
-        log.warning("llm_intent could not parse '%s' as intent label",
-                    content[:80])
+        log.warning("llm_intent could not parse intent label")
         return None
 
     elapsed = time.perf_counter() - t0
@@ -277,7 +278,7 @@ def _parse_label(content: str) -> Optional[str]:
     The prompt asks for ONE word but local LLMs sometimes hedge with
     `intent: author_vocab` or `\"author_vocab\"` or markdown. Strip the
     obvious wrappers and check membership."""
-    if not content:
+    if not isinstance(content, str) or not content:
         return None
     s = content.strip().strip("\"'`").strip()
     # Take first token (often the LLM gives just the label, but
@@ -365,24 +366,7 @@ def _full_system_prompt() -> str:
 
 
 def _parse_full_json(content: str) -> dict | None:
-    """Pull JSON out of the LLM response. LLMs sometimes wrap with
-    ```json ... ``` fences or add prose; strip and try."""
-    if not content:
-        return None
-    import re
-    s = content.strip()
-    # Strip markdown fences
-    if s.startswith("```"):
-        s = re.sub(r"^```(?:json)?\s*", "", s)
-        s = re.sub(r"\s*```\s*$", "", s)
-    # Find the first { ... } block — handles preamble like "Ответ: {...}".
-    m = re.search(r"\{.*\}", s, re.DOTALL)
-    if not m:
-        return None
-    try:
-        return json.loads(m.group(0))
-    except json.JSONDecodeError:
-        return None
+    return json_object(content)
 
 
 def classify_and_extract(text: str, history: list[dict] | None = None
@@ -400,24 +384,15 @@ def classify_and_extract(text: str, history: list[dict] | None = None
     if not text or not text.strip():
         return None
 
-    key = _cache_key(text)
+    user_msg = _user_message(text, history)
+    output_format = orch_format(INTENT_SCHEMA)
+    key = prompt_key(LLM_INTENT_MODEL, user_msg, host=OLLAMA_HOST, history=history,
+                     output_format=output_format)
     with _LOCK_FULL:
         cached = _CACHE_FULL.get(key)
         if cached is not None:
             _CACHE_FULL.move_to_end(key)
             return dict(cached)  # defensive copy
-
-    user_msg = text.strip()
-    if history:
-        for msg in reversed(history):
-            if isinstance(msg, dict) and msg.get("role") == "user":
-                prior = (msg.get("content") or "").strip()
-                if prior and prior != user_msg:
-                    user_msg = (
-                        f"Предыдущая реплика пользователя: {prior[:200]}\n"
-                        f"Текущая реплика: {user_msg}"
-                    )
-                break
 
     from scripts.v2.token_budget import TokenBudget
     _budget = TokenBudget(model=LLM_INTENT_MODEL)
@@ -434,7 +409,7 @@ def classify_and_extract(text: str, history: list[dict] | None = None
         # WP-1 PR-1 (WC_ORCHESTRATOR_FORMAT): "json" by default (no-op);
         # =schema swaps in INTENT_SCHEMA so Ollama constrains the label to the
         # real taxonomy + the entity slots the parser reads (structured output).
-        "format": orch_format(INTENT_SCHEMA),
+        "format": output_format,
         # num_ctx MUST match the renderer's TokenBudget(model).ctx so the
         # shared wordcracker:v2 runner isn't rebuilt on a ctx flip (S-P2).
         "options": {
@@ -451,32 +426,36 @@ def classify_and_extract(text: str, history: list[dict] | None = None
         r = requests.post(f"{OLLAMA_HOST}/api/chat", json=payload,
                           timeout=LLM_INTENT_TIMEOUT)
         r.raise_for_status()
-        resp = r.json()
+        resp = response_body(r)
         try:
             from scripts.v2.observability import log_llm_latency
             log_llm_latency("llm_intent", payload.get("model"),
                             payload.get("options", {}).get("num_ctx"), resp)
         except Exception:
             pass
-        content = ((resp.get("message") or {}).get("content") or "").strip()
+        content = final_text(resp)
     except Exception as e:
         log.warning("llm_intent classify_and_extract failed: %s", e)
         return None
 
     parsed = _parse_full_json(content)
     if parsed is None:
-        log.warning("llm_intent could not parse full response: %s",
-                    content[:200])
+        log.warning("llm_intent could not parse full response")
         return None
 
-    # Validate the intent label
+    # A bad filter cannot silently broaden the tool query. Keep the short
+    # classifier's prose recovery out of this structured response path.
     label = parsed.get("intent")
-    if not isinstance(label, str) or label.lower() not in INTENTS:
-        # Try to recover via the simple parser fallback
-        label = _parse_label(label or "")
-        if label is None:
+    if not isinstance(label, str) or label.strip().lower() not in INTENTS:
+        return None
+    label = label.strip().lower()
+    for field in ("author", "book_title", "word", "country"):
+        if parsed.get(field) is not None and not isinstance(parsed[field], str):
             return None
-    label = label.lower()
+    for field in ("year_from", "year_to"):
+        year = parsed.get(field)
+        if year is not None and (not isinstance(year, (int, str)) or _clean_int(year) is None):
+            return None
 
     out = {
         "intent": label,
@@ -487,6 +466,10 @@ def classify_and_extract(text: str, history: list[dict] | None = None
         "year_to": _clean_int(parsed.get("year_to")),
         "country": _clean_country(parsed.get("country")),
     }
+    if _clean_str(parsed.get("country")) and not out["country"]:
+        return None
+    if out["year_from"] and out["year_to"] and out["year_from"] > out["year_to"]:
+        return None
 
     elapsed = time.perf_counter() - t0
     log.info("llm_intent classify_and_extract %r → %s + ents in %.2fs",
@@ -514,7 +497,7 @@ def _clean_int(v) -> int | None:
         return None
     try:
         n = int(v)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if 1500 <= n <= 2100:
         return n

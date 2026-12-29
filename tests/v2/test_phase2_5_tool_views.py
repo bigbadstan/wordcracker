@@ -373,7 +373,7 @@ class LearningAndCorpusViews(unittest.TestCase):
                 "ipa": "əˈdʒɑːr", "pos": "ADJ",
                 "definition_en": "slightly open",
                 "primary_family": "Germanic"}
-        with mock.patch("scripts.learning_tools.enrich_word",
+        with mock.patch("scripts.v2.word_annotations.enrich_word",
                         return_value=fake):
             from scripts.v2.tools.learning.enrich import enrich_word
             r = enrich_word("ajar")

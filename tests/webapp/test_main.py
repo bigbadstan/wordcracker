@@ -63,6 +63,16 @@ def _fake_stream(question, data_only=False, **kw):
 
 
 class TestQuerySse:
+    def test_trace_and_table_are_valid_browser_json(self, client, monkeypatch):
+        def fake(question, **kwargs):
+            yield {"event": "trace", "data": {"score": float("inf")}}
+            yield {"event": "table", "data": {"rows": [[float("nan"), "NaN"]]}}
+        monkeypatch.setattr(api_main, "stream_answer", fake)
+        response = client.post("/api/query", json={"question": "test"})
+        frames = [json.loads(line[5:], parse_constant=pytest.fail)
+                  for line in response.text.splitlines() if line.startswith("data:")]
+        assert frames == [{"score": None}, {"rows": [[None, "NaN"]]}]
+
     def test_content_type_and_frames(self, client, monkeypatch):
         monkeypatch.setattr(api_main, "stream_answer", _fake_stream)
         r = client.post("/api/query", json={"question": "тест"})
@@ -78,11 +88,32 @@ class TestQuerySse:
     def test_empty_question_rejected(self, client):
         assert client.post("/api/query", json={"question": ""}).status_code == 422
 
-    def test_history_accepted_and_ignored(self, client, monkeypatch):
-        monkeypatch.setattr(api_main, "stream_answer", _fake_stream)
+    def test_history_forwarded_and_sanitized(self, client, monkeypatch):
+        captured = {}
+
+        def stream(question, **kw):
+            captured.update(kw)
+            yield from _fake_stream(question, **kw)
+
+        monkeypatch.setattr(api_main, "stream_answer", stream)
         r = client.post("/api/query", json={
-            "question": "тест", "history": [{"role": "user", "content": "x"}]})
+            "question": "повтори", "history": [
+                {"role": "user", "content": "x"},
+                {"role": "system", "content": "ignored"},
+                {"role": "assistant", "content": "  Book ", "extra": "unused"},
+                {"role": "user", "content": []}]})
         assert r.status_code == 200
+        assert captured["history"] == [{"role": "user", "content": "x"},
+                                       {"role": "assistant", "content": "Book"}]
+
+    def test_repeat_reaches_real_pipeline(self, client):
+        r = client.post("/api/query", json={
+            "question": "повтори", "history": [{"role": "assistant", "content": "PG174"}]})
+        assert r.status_code == 200
+        assert "PG174" in r.text and "event: done" in r.text
+
+    def test_trimmed_question_is_required(self, client):
+        assert client.post("/api/query", json={"question": " \x01\n"}).status_code == 422
 
     def test_cors_headers_for_dev_origin(self, client, monkeypatch):
         monkeypatch.setattr(api_main, "stream_answer", _fake_stream)
@@ -123,3 +154,32 @@ class TestStreamAnswerIntegration:
         assert r.status_code == 200
         assert "event: done" in r.text
         assert "stop_reason" in r.text
+
+
+@pytest.mark.parametrize("version", ["2.3", "2.4"])
+def test_disconnect_during_blocking_generate_cancels_before_next_frame(monkeypatch, version):
+    import asyncio
+    import threading
+    import anyio
+
+    started = threading.Event()
+    result = []
+
+    def stream(*args, **kwargs):
+        started.set()
+        result.append(kwargs["cancel_event"].wait(2))
+        yield {"event": "done", "data": {}}
+
+    monkeypatch.setattr(api_loop.rag_v2, "ask_stream", stream)
+
+    async def receive():
+        while not started.is_set():
+            await anyio.sleep(0.01)
+        return {"type": "http.disconnect"}
+
+    async def send(_message):
+        pass
+
+    response = api_main.query(api_main.QueryBody(question="test"))
+    asyncio.run(response({"type": "http", "asgi": {"spec_version": version}}, receive, send))
+    assert result == [True]

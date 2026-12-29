@@ -26,6 +26,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # repo root for scripts.v2.*
+from scripts.chat_input import (
+    MAX_HISTORY_TURNS, MAX_HISTORY_BYTES, MAX_QUESTION_CHARS,
+    clean_text, clean_history,
+)
+from scripts.json_output import public_json
 from rag_query import ASSISTANT_NAME
 from rag_query import TOOLS_SPEC  # combined rag_tools + learning_tools
 
@@ -84,9 +89,6 @@ def ask_stream(question, history=None, **kw):
 # (multi-MB payloads, 1000-message histories, recursive JSON, prompt
 # injection via giant context bombs).
 MAX_PAYLOAD_BYTES   = 64 * 1024     # ~64 KB request body
-MAX_QUESTION_CHARS  = 4_000         # ~5× the longest Q40 from the vault
-MAX_HISTORY_TURNS   = 50            # past 50 turns = ~1 hour conversation
-MAX_HISTORY_BYTES   = 64 * 1024     # 64 KB clipped from tail
 # v5 Phase 5 P8 — client-side composer cap. Closes B-R14-17: oversized
 # request used to poison localStorage history → next normal request also
 # got HTTP 400. Now composer refuses before send; nothing poisons history.
@@ -119,15 +121,19 @@ PAGE = r"""<!doctype html>
   details.trace summary { cursor:pointer; user-select:none; }
   details.trace pre { background:#1a1d22; padding:8px; border-radius:4px;
                       overflow-x:auto; font-size:11px; max-height:200px; }
-  .live-status { color:#888; font-size:13px; padding:6px 0; }
+  .live-status { color:#b7bec8; font-size:13px; padding:6px 0; }
+  .live-status .steps { max-height:9rem; overflow:auto; margin-top:6px; }
+  .live-status .think, .live-status .plan { overflow-wrap:anywhere; }
   .live-status .row { display:flex; gap:8px; align-items:baseline; margin-bottom:4px;
                       font-family:ui-monospace,monospace; font-size:12px; }
   .live-status .row .ico { width:18px; }
   .live-status .row.run    .ico::after { content:"⏳"; animation:spin 1.5s linear infinite; display:inline-block; }
   .live-status .row.ok     .ico::after { content:"✅"; }
   .live-status .row.fail   .ico::after { content:"❌"; }
-  .live-status .row .args  { color:#666; }
-  .live-status .row .ms    { margin-left:auto; color:#7ed321; font-variant-numeric:tabular-nums; }
+  .live-status .row .args  { color:#bbc2cd; overflow-wrap:anywhere; }
+  .live-status .row .ms    { margin-left:auto; font-variant-numeric:tabular-nums; }
+  .live-status .row.fail, .partial-note { color:#ffc172; }
+  .msg.assistant.partial { border-color:#ffc172; }
   .live-status .iter       { color:#50e3c2; font-size:11px; margin-top:6px; }
   .live-status .think      { color:#50e3c2; }
   .live-status .think::after { content:"…"; animation:dots 1.2s steps(4) infinite; }
@@ -250,7 +256,7 @@ PAGE = r"""<!doctype html>
 <div id=onboarding-overlay style="display:none;">
   <div id=onboarding-card>
     <h2>Привет, я Словоёб</h2>
-    <p>Литературный аналитик корпуса Project Gutenberg — <b>~55 000 английских книг</b>, проиндексированных семантически (ChromaDB) и лексически (FTS5).</p>
+    <p>Помогаю искать и сравнивать книги из корпуса Project Gutenberg по смыслу и по словам.</p>
     <p>Что умею:</p>
     <div class=feat>Стилометрия: фирменные слова автора, сравнение, кто на кого похож</div>
     <div class=feat>Книги: уровень сложности, архаизмы, эмоциональный профиль</div>
@@ -284,6 +290,7 @@ PAGE = r"""<!doctype html>
 <form id=f>
   <textarea id=q placeholder="Ctrl+Enter — отправить" autofocus></textarea>
   <button id=send>send</button>
+  <button id=cancel type=button hidden>Стоп</button>
 </form>
 <div id=stats-footer>
   <span class=stat-key>queries:</span><span id=stat-total class=stat-val>—</span>
@@ -294,23 +301,67 @@ PAGE = r"""<!doctype html>
   <span class=stat-key id=stat-window>last 256 reqs</span>
 </div>
 
-<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/markdown-it@15.2.2/dist/browser/markdown-it.umd.min.js"
+        integrity="sha384-K4ueYKd4VOZxiQUemn/SRdg25iLyQSuNqBWsLdFa9pA5w6zZWGJvQNhknS/LGSjZ"
+        crossorigin="anonymous" referrerpolicy="no-referrer"></script>
 <script>
 const log = document.getElementById('log');
 const q   = document.getElementById('q');
 const send = document.getElementById('send');
+const cancel = document.getElementById('cancel');
+let activeRequest = null;
+cancel.onclick = () => activeRequest?.abort();
+const markdown = window.markdownit?.({html: false}).disable('image');
+function renderAnswer(element, text) {
+  if (markdown) element.innerHTML = markdown.render(text);
+  else element.textContent = text;
+}
 const HKEY = 'wordcracker_chat_history_v1';
-// v2.9: client-side history clip. Stan round 5 Q11 caught localStorage
-// overflow → HTTP 400 once total payload (history + new question) >64KB
-// (the server-side cap from v2.3). 200 KB total cap here, with
-// truncate-from-head when exceeded, guarantees no request ever hits the
-// server-side limit. Plus 30-turn cap (which already matches the server's
-// MAX_HISTORY_TURNS).
+// Keep a larger local transcript, but measure each wire request in UTF-8
+// bytes including the question and all JSON escapes. Drop whole old turns.
 const HIST_MAX_BYTES = 200 * 1024;
-const HIST_MAX_TURNS = 30;
+const HIST_MAX_TURNS = 50;
+const REQUEST_LIMIT = 64 * 1024;
+function chatPayload(question, history) {
+  const turns = history.slice(-HIST_MAX_TURNS).map(({role, content}) => ({role, content}));
+  let body = JSON.stringify({question, history: turns});
+  // clean_history uses JSON separators with spaces (+4 per turn).
+  while (turns.length && (composerByteSize(body) > REQUEST_LIMIT ||
+         composerByteSize(JSON.stringify(turns)) + 4 * turns.length > REQUEST_LIMIT)) {
+    turns.splice(0, 2);
+    body = JSON.stringify({question, history: turns});
+  }
+  return body;
+}
 
+// Reading shared storage on every send could inject another tab's turns.
+let transcript = [];
+try {
+  const saved = JSON.parse(localStorage.getItem(HKEY));
+  if (Array.isArray(saved)) {
+    for (let i = 1; i < saved.length; i++) {
+      const user = saved[i-1], reply = saved[i];
+      if (user?.role === 'user' && reply?.role === 'assistant' &&
+          typeof user.content === 'string' && user.content.trim() &&
+          typeof reply.content === 'string' && reply.content.trim()) {
+        transcript.push({role:'user', content:user.content},
+          {role:'assistant', content:reply.content, partial:reply.partial === true});
+      }
+    }
+    transcript = transcript.slice(-HIST_MAX_TURNS);
+  }
+} catch { /* empty transcript */ }
+function readSetting(key) {
+  try { return localStorage.getItem(key); } catch { return null; }
+}
+function writeSetting(key, value) {
+  try {
+    if (value === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, value);
+  } catch { /* Storage may be disabled. Keep the current tab usable. */ }
+}
 function loadHistory() {
-  try { return JSON.parse(localStorage.getItem(HKEY)) || []; } catch { return []; }
+  return transcript.slice();
 }
 function _serialize(h) { return JSON.stringify(h); }
 function saveHistory(h) {
@@ -322,10 +373,11 @@ function saveHistory(h) {
     clipped = clipped.slice(-HIST_MAX_TURNS);
   }
   let serialized = _serialize(clipped);
-  while (serialized.length > HIST_MAX_BYTES && clipped.length > 2) {
+  while (composerByteSize(serialized) > HIST_MAX_BYTES && clipped.length > 2) {
     clipped = clipped.slice(2);  // drop oldest user+assistant pair
     serialized = _serialize(clipped);
   }
+  transcript = clipped;
   try {
     localStorage.setItem(HKEY, serialized);
   } catch (e) {
@@ -333,13 +385,15 @@ function saveHistory(h) {
     try {
       localStorage.setItem(HKEY, _serialize(clipped.slice(-4)));
     } catch {
-      localStorage.removeItem(HKEY);
+      writeSetting(HKEY, null);
     }
   }
 }
 function clearHistory() {
   if (confirm('Очистить историю?')) {
-    localStorage.removeItem(HKEY);
+    activeRequest?.abort();
+    transcript = [];
+    writeSetting(HKEY, null);
     log.innerHTML = '';
     document.getElementById('suggestions').classList.remove('force-show');
     renderSuggestions();
@@ -366,11 +420,18 @@ function toggleHints() {
   host.classList.add('force-show');
 }
 
-function render(role, text, extras) {
+function render(role, text, extras, partial = false) {
   const div = document.createElement('div');
   div.className = 'msg ' + role;
   if (role === 'assistant') {
-    div.innerHTML = marked.parse(text || '');
+    renderAnswer(div, text);
+    if (partial) {
+      div.classList.add('partial');
+      const note = document.createElement('div');
+      note.className = 'partial-note';
+      note.textContent = 'Ответ частичный. Часть дополнительных данных недоступна.';
+      div.prepend(note);
+    }
     if (extras) {
       const meta = document.createElement('div');
       meta.className = 'meta-row';
@@ -415,32 +476,39 @@ function renderError(msg, retryText) {
 }
 
 async function submit(text) {
+  if (send.disabled) return;
   hideSuggestionsOnSubmit();
   const history = loadHistory();
   history.push({role: 'user', content: text});
-  saveHistory(history);
   render('user', text);
 
   send.disabled = true;
   send.textContent = '…';
+  cancel.hidden = false;
+  const request = new AbortController();
+  activeRequest = request;
+  let timedOut = false;
+  const timeout = setTimeout(() => { timedOut = true; request.abort(); }, 180000);
+  let reader;
 
   // create a live-status block we update as SSE events arrive
   const live = document.createElement('div');
   live.className = 'msg assistant';
   const status = document.createElement('div');
   status.className = 'live-status';
-  status.innerHTML = '<div class=think>думаю</div>';
+  status.innerHTML = '<div class=think role=status>Составляю план</div><div class=plan></div><div class=steps></div>';
+  const stepsLog = status.querySelector('.steps');
   live.appendChild(status);
   log.appendChild(live);
   log.scrollTop = log.scrollHeight;
 
   const t0 = Date.now();
-  const timer = setInterval(() => {
-    const el = status.querySelector('.think');
-    if (el) el.textContent = 'думаю (' + ((Date.now()-t0)/1000).toFixed(1) + 's)';
-  }, 200);
-
-  const toolRows = {};   // name → row element (last-pending)
+  let phase = 'Составляю план', total = 0, skipped = 0, incomplete = false;
+  const update = () => {
+    status.querySelector('.think').textContent = phase + ' · ' + Math.floor((Date.now()-t0)/1000) + ' с';
+  };
+  const timer = setInterval(update, 1000);
+  const toolRows = new Map();
   const tools = [];
   let intentLabel = null;        // captured from {event:'intent'} early in stream
   let intentConfidence = null;   // confidence value from same event
@@ -450,58 +518,84 @@ async function submit(text) {
     const r = await fetch('/api/chat/stream', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({question: text, history: history.slice(0, -1)}),
+      body: chatPayload(text, history.slice(0, -1)),
+      signal: request.signal,
     });
     if (!r.ok || !r.body) throw new Error('HTTP ' + r.status);
-    const reader = r.body.getReader();
-    const decoder = new TextDecoder();
+    reader = r.body.getReader();
+    const decoder = new TextDecoder('utf-8', {fatal: true});
     let buffer = '';
     let answerText = '';
-    let final;
+    let final, streamError;
 
-    while (true) {
+    while (!final) {
       const {done, value} = await reader.read();
+      request.signal.throwIfAborted();
       if (done) break;
-      buffer += decoder.decode(value, {stream:true});
+      buffer = (buffer + decoder.decode(value, {stream:true})).replace(/\r\n/g, '\n');
       // SSE messages: lines of "data: <json>\n\n"
       let idx;
       while ((idx = buffer.indexOf('\n\n')) !== -1) {
         const raw = buffer.slice(0, idx); buffer = buffer.slice(idx+2);
-        const line = raw.startsWith('data: ') ? raw.slice(6) : raw;
-        let ev; try { ev = JSON.parse(line); } catch { continue; }
+        if (raw.startsWith(':')) continue;
+        if (!raw.startsWith('data:')) throw new Error('Invalid event');
+        const ev = JSON.parse(raw.slice(5));
+        if (!ev || typeof ev.event !== 'string') throw new Error('Invalid event');
         switch (ev.event) {
-          case 'start':
-            status.querySelector('.think').textContent = 'думаю';
+          case 'plan':
+          case 'v4_plan': {
+            const steps = Array.isArray(ev.steps) ? ev.steps : [];
+            total = ev.total || steps.length;
+            const names = [...new Set(steps.map(s => s.tool))];
+            status.querySelector('.plan').textContent = 'План · шагов ' + total + ' · ' + names.join(' → ');
+            phase = 'Начинаю поиск';
+            break;
+          }
+          case 'tool_skip':
+            skipped++;
+            phase = 'Шаг пропущен · ' + ev.name;
+            break;
+          case 'budget_exceeded':
+            streamError = true;
+            phase = 'Достигнут лимит, собираю доступные данные';
             break;
           case 'iter': {
             const row = document.createElement('div');
             row.className = 'iter';
             row.textContent = '— iteration ' + ev.n + ' —';
-            status.appendChild(row);
+            stepsLog.appendChild(row);
             break;
           }
           case 'tool_call': {
+            total = ev.total || total;
+            const n = (ev.step_idx ?? (tools.length + skipped)) + 1;
+            const subject = ev.args?.word ?? ev.args?.lemma ?? ev.args?.pg_id;
+            phase = 'Шаг ' + n + (total ? ' из ' + total : '') + ' · ' + ev.name +
+              (subject ? ' · ' + String(subject).slice(0, 80) : '');
             const row = document.createElement('div');
             row.className = 'row run';
             row.innerHTML = '<span class=ico></span><b></b><span class=args></span>';
             row.querySelector('b').textContent = ev.name;
             row.querySelector('.args').textContent =
-              ' ' + JSON.stringify(ev.args).slice(0, 80);
-            status.appendChild(row);
-            toolRows[ev.name] = row;
+              ' ' + JSON.stringify(ev.args || {}).slice(0, 80);
+            stepsLog.appendChild(row);
+            toolRows.set(ev.name, row);
             tools.push({name: ev.name, args: ev.args});
             break;
           }
           case 'tool_result': {
-            const row = toolRows[ev.name];
+            const row = toolRows.get(ev.name);
+            incomplete ||= ev.ok !== true;
+            phase = ev.ok === true ? 'Обрабатываю данные' : 'Шаг не выполнен · ' + ev.name;
             if (row) {
               row.classList.remove('run');
-              row.classList.add('ok');
+              row.classList.add(ev.ok === true ? 'ok' : 'fail');
+              toolRows.delete(ev.name);
               const ms = document.createElement('span'); ms.className = 'ms';
               ms.textContent = ev.ms + ' ms';
               row.appendChild(ms);
             }
-            tools[tools.length-1].result_summary = ev.summary;
+            if (tools.length) tools[tools.length-1].result_summary = ev.summary;
             break;
           }
           case 'intent':
@@ -509,28 +603,53 @@ async function submit(text) {
             intentConfidence = ev.confidence;
             // Update the live-status header so the user sees the planner
             // verdict immediately.
-            const ihint = status.querySelector('.think');
-            if (ihint) ihint.textContent = 'planner: ' + ev.label;
+            phase = 'Составляю план · ' + ev.label;
             break;
           case 'critic':
             criticInfo = ev;
+            phase = 'Завершаю проверку';
             break;
           case 'answer':
             answerText = ev.text;
             break;
           case 'done':
             final = ev;
+            if ((ev.stop_reason && ev.stop_reason !== 'complete') || toolRows.size) streamError = true;
+            incomplete ||= ev.partial === true || (Array.isArray(ev.tool_calls) && ev.tool_calls.some(t => t.ok === false));
             break;
           case 'error':
-            renderError(ev.message, text);
-            return;
+            streamError = true;
+            break;
         }
+        update();
+        stepsLog.scrollTop = stepsLog.scrollHeight;
+        log.scrollTop = log.scrollHeight;
+        if (final) break;
       }
     }
 
+    if (final?.stop_reason === 'max_iterations' && (typeof answerText !== 'string' || !answerText.trim())) {
+      live.remove();
+      renderError('Достигнут лимит времени или шагов. Попробуйте сузить запрос.', text);
+      return;
+    }
+    if (!final || typeof answerText !== 'string' || !answerText.trim()) {
+      throw new Error('Missing final answer');
+    }
     // upgrade the live block to the proper assistant bubble
     clearInterval(timer);
-    live.innerHTML = marked.parse(answerText || '');
+    renderAnswer(live, answerText);
+    if (streamError || incomplete) {
+      live.classList.add('partial');
+      const warning = document.createElement('div');
+      warning.className = 'partial-note';
+      warning.setAttribute('role', 'status');
+      warning.textContent = final.stop_reason === 'max_iterations'
+        ? 'Ответ неполный. Достигнут лимит времени или шагов.'
+        : streamError ? 'Ответ неполный. Не удалось завершить запрос.'
+        : 'Ответ частичный. Часть дополнительных данных недоступна.';
+      live.prepend(warning);
+    }
 
     // Sprint 10 badges row: engine / intent / critic / copy button.
     const badges = document.createElement('div');
@@ -543,13 +662,19 @@ async function submit(text) {
       b.className = 'badge intent'; b.textContent = 'intent: ' + intentLabel;
       badges.appendChild(b);
     }
-    if (criticInfo) {
+    if (criticInfo && !streamError && !incomplete) {
       const b = document.createElement('span');
-      b.className = 'badge critic ' + (criticInfo.issues_flagged ? 'warn' : 'ok');
+      const clean = criticInfo.status === 'checked' && criticInfo.verified === true && !criticInfo.issues_flagged;
+      const exact = criticInfo.source === 'evidence';
+      b.className = 'badge critic ' + (clean && !criticInfo.issues_flagged ? 'ok' : 'warn');
       b.title = criticInfo.summary || '';
-      b.textContent = criticInfo.issues_flagged
-        ? `⚠ critic: ${criticInfo.unsupported_claims_n} flag(s)`
-        : '✓ critic clean';
+      b.textContent = criticInfo.issues_flagged ? '⚠ Есть замечания'
+        : clean ? '✓ Проверено'
+        : criticInfo.status === 'checked' ? 'Ответ не подтверждён'
+        : criticInfo.status === 'unavailable' ? 'Проверка недоступна'
+        : criticInfo.status === 'inconclusive' ? 'Проверка не дала однозначного результата'
+        : exact ? 'Таблица из данных корпуса'
+        : 'Без дополнительной проверки';
       badges.appendChild(b);
     }
     if (answerText) {
@@ -634,7 +759,7 @@ async function submit(text) {
       resetClarifyStreak();
     }
 
-    if (final) {
+    if (Array.isArray(final.tool_calls)) {
       const meta = document.createElement('div');
       meta.className = 'meta-row';
       meta.textContent = `${final.iterations} iter · ${final.elapsed_sec}s · ${final.tool_calls.length} call(s)`;
@@ -645,23 +770,36 @@ async function submit(text) {
         det.innerHTML = '<summary>tool trace</summary>';
         const pre = document.createElement('pre');
         pre.textContent = final.tool_calls.map(tc =>
-          `· ${tc.name}(${JSON.stringify(tc.args)})\n  → ${tc.result_summary}`
+          `· ${tc.name}(${JSON.stringify(tc.args)})\n  → ${tc.ok === false ? 'Шаг не выполнен' : tc.result_summary}`
         ).join('\n\n');
         det.appendChild(pre);
         live.appendChild(det);
       }
     }
-    history.push({role: 'assistant', content: answerText});
-    saveHistory(history);
+    if (!streamError) {
+      history.push({role: 'assistant', content: answerText, partial: incomplete});
+      saveHistory(history);
+    } else {
+      renderError('Ответ неполный и не добавлен в историю.', text);
+    }
     log.scrollTop = log.scrollHeight;
     // v2.5: refresh the footer immediately so user sees the new
     // count/avg without waiting for the next 10s tick.
     refreshStats();
-  } catch (e) {
-    clearInterval(timer);
+  } catch {
+    const visible = live.isConnected;
     live.remove();
-    renderError('Stream error: ' + e.message, text);
+    if (visible) renderError(timedOut ? 'Истекло время ожидания.'
+      : request.signal.aborted ? 'Запрос отменён.' : 'Ответ прерван.', text);
   } finally {
+    clearInterval(timer);
+    clearTimeout(timeout);
+    if (reader) {
+      reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
+    activeRequest = null;
+    cancel.hidden = true;
     send.disabled = false;
     send.textContent = 'send';
     q.focus();
@@ -738,19 +876,19 @@ function hideSuggestionsOnSubmit() {
 // v2.8: progressive help overlay after N consecutive clarify responses.
 const CLARIFY_KEY = 'wordcracker_clarify_streak';
 function bumpClarify() {
-  const n = (parseInt(localStorage.getItem(CLARIFY_KEY) || '0', 10) + 1);
-  localStorage.setItem(CLARIFY_KEY, String(n));
+  const n = (parseInt(readSetting(CLARIFY_KEY) || '0', 10) + 1);
+  writeSetting(CLARIFY_KEY, String(n));
   if (n >= 3) {
     document.getElementById('help-overlay').style.display = 'block';
   }
 }
 function resetClarifyStreak() {
-  localStorage.setItem(CLARIFY_KEY, '0');
+  writeSetting(CLARIFY_KEY, '0');
   document.getElementById('help-overlay').style.display = 'none';
 }
 function dismissHelp() {
   document.getElementById('help-overlay').style.display = 'none';
-  localStorage.setItem(CLARIFY_KEY, '0');
+  writeSetting(CLARIFY_KEY, '0');
 }
 function useExample(text) {
   dismissHelp();
@@ -796,16 +934,16 @@ setInterval(refreshStats, 10000);
 const ONB_KEY = 'wordcracker_onboarded_v1';
 function dismissOnboarding() {
   document.getElementById('onboarding-overlay').style.display = 'none';
-  localStorage.setItem(ONB_KEY, '1');
+  writeSetting(ONB_KEY, '1');
   q.focus();
 }
-if (!localStorage.getItem(ONB_KEY) && loadHistory().length === 0) {
+if (!readSetting(ONB_KEY) && loadHistory().length === 0) {
   document.getElementById('onboarding-overlay').style.display = 'flex';
 }
 
 // restore history
 for (const m of loadHistory()) {
-  render(m.role, m.content);
+  render(m.role, m.content, null, m.partial);
 }
 renderSuggestions();
 
@@ -819,13 +957,13 @@ function composerByteSize(s) {
 document.getElementById('f').addEventListener('submit', e => {
   e.preventDefault();
   const text = q.value.trim();
-  if (!text) return;
+  if (!text || send.disabled) return;
   const size = composerByteSize(text);
-  if (size > COMPOSER_MAX_BYTES) {
+  if (size > COMPOSER_MAX_BYTES || [...text].length > 4000) {
     const div = document.createElement('div');
     div.className = 'msg error';
     div.innerHTML = '⚠️ Запрос слишком длинный — <b>' + Math.round(size/1024) +
-      ' КБ</b> при лимите ' + Math.round(COMPOSER_MAX_BYTES/1024) + ' КБ. ' +
+      ' КБ</b> при лимите ' + Math.round(COMPOSER_MAX_BYTES/1024) + ' КБ и 4000 символов. ' +
       'Большие тексты не отправляются и не пишутся в историю. ' +
       'Сократи запрос (или загрузи книгу через <code>/admin/</code> и спрашивай по PG id).';
     log.appendChild(div);
@@ -952,9 +1090,9 @@ class Handler(BaseHTTPRequestHandler):
                 "/admin/bad_answers?"):
             try:
                 from scripts.v2.feedback import list_recent
-            except ImportError as e:
+            except ImportError:
                 return self._send(500,
-                                  json.dumps({"error": f"feedback unavailable: {e}"}),
+                                  json.dumps({"error": "feedback unavailable"}),
                                   "application/json")
             # Parse query string ?limit=N&days=N
             limit = 200
@@ -974,9 +1112,9 @@ class Handler(BaseHTTPRequestHandler):
                     pass
             try:
                 records = list_recent(days_back=days, limit=limit)
-            except Exception as e:
+            except Exception:
                 return self._send(500,
-                                  json.dumps({"error": str(e)}),
+                                  json.dumps({"error": "feedback unavailable"}),
                                   "application/json")
             return self._send(200,
                               json.dumps({"count": len(records),
@@ -998,6 +1136,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _stream_chat(self, payload):
         """SSE endpoint — pump ask_stream events to the client."""
+        question, history, err = self._sanitize_chat_payload(payload)
+        if err:
+            return self._send(400, json.dumps({"error": err}), "application/json")
         try:
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -1007,23 +1148,16 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             return  # client already gone before we wrote a byte
 
-        question, history, err = self._sanitize_chat_payload(payload)
-        if err:
-            try:
-                msg = json.dumps({"event": "error", "message": err},
-                                 ensure_ascii=False)
-                self.wfile.write(f"data: {msg}\n\n".encode("utf-8"))
-            except (BrokenPipeError, ConnectionResetError):
-                pass
-            return
         # Sprint 22+ alpha6 (Round 13 B1) — SSE keep-alive heartbeat.
         # Long tool calls (~60-120s for heavy queries) used to silently
         # drop the connection because no event fired during the wait,
         # and nginx/CF closed the idle stream. Wrap the generator in
-        # a queue+thread: main loop pulls with 20s timeout and writes
+        # a queue+thread: a short heartbeat also detects disconnect
+        # during a long tool call. The main loop writes an
         # SSE comment `:keepalive\n\n` on timeout. Comments don't
         # trigger client `onmessage` so the UI stays clean.
         import queue, threading
+        from scripts.api_loop import final_status, public_event
         ev_q: queue.Queue = queue.Queue()
         SENTINEL = object()
         # S-P2b — set on client disconnect so the producer thread closes
@@ -1043,10 +1177,15 @@ class Handler(BaseHTTPRequestHandler):
 
         threading.Thread(target=_producer, daemon=True).start()
 
+        saw_answer = False
+        failed = False
+        optional_miss = False
+        pending = 0
+        budget_exceeded = False
         try:
             while True:
                 try:
-                    ev = ev_q.get(timeout=20)
+                    ev = ev_q.get(timeout=2)
                 except queue.Empty:
                     # Keep connection alive while a tool runs > 20s.
                     try:
@@ -1060,48 +1199,57 @@ class Handler(BaseHTTPRequestHandler):
                         return
                     continue
                 if ev is SENTINEL:
-                    break
+                    raise EOFError("pipeline ended without done")
                 if isinstance(ev, dict) and "_producer_error" in ev:
                     raise ev["_producer_error"]
-                line = "data: " + json.dumps(ev, ensure_ascii=False, default=str) + "\n\n"
+                kind = ev.get("event")
+                if kind in ("thinking", "reasoning", "reasoning_content", "render_token"):
+                    continue
+                ev = public_event(ev)
+                if kind == "answer":
+                    saw_answer = isinstance(ev.get("text"), str) and bool(ev["text"].strip())
+                elif kind == "error":
+                    failed = True
+                    ev = {"event": "error", "kind": "pipeline",
+                          "message": "Не удалось завершить запрос."}
+                elif kind == "budget_exceeded":
+                    budget_exceeded = True
+                elif kind == "tool_call":
+                    pending += 1
+                elif kind == "tool_result":
+                    pending = max(0, pending - 1)
+                    if ev.get("ok") is not True:
+                        if ev.get("optional") is True:
+                            optional_miss = True
+                        else:
+                            failed = True
+                elif kind == "done":
+                    ev.update(final_status(ev, budget=budget_exceeded,
+                                           failed=failed or pending or not saw_answer,
+                                           optional_miss=optional_miss))
+                line = "data: " + public_json(ev) + "\n\n"
                 try:
                     self.wfile.write(line.encode("utf-8"))
                     self.wfile.flush()
+                    if kind == "done":
+                        return
                 except (BrokenPipeError, ConnectionResetError):
                     cancel_event.set()  # S-P2b — signal producer to close socket
                     return  # client gone — stop pumping events
                 except Exception:
                     cancel_event.set()
                     return  # client gone (TLS error, etc.)
-        except Exception as e:
-            # Sprint 21 B104 — soft fix for «network error». Top-level
-            # SSE catch sometimes never makes it to the client (headers
-            # already sent, connection half-closed). Emit a structured
-            # friendly event + an answer-shaped fallback so the UI has
-            # something to show regardless of where in the stream we
-            # died. Each write is wrapped — by the time we get here
-            # the connection may be broken.
-            msg = str(e)[:200].replace('"', "'").replace("\n", " ")
-            payload = (
-                f'data: {{"event":"error","kind":"server",'
-                f'"message":"⚠️ Сбой сервера ({type(e).__name__}). '
-                f'Попробуй ещё раз через минуту.","detail":"{msg}"}}\n\n'
-            )
+        except Exception:
+            cancel_event.set()
+            # Headers are already sent. End with an explicit failure, never
+            # an answer-shaped fallback that a client might add to history.
+            payload = "data: " + json.dumps({
+                "event": "error", "kind": "server",
+                "message": "Сбой сервера. Попробуй ещё раз через минуту.",
+            }, ensure_ascii=False) + "\n\n"
             try:
                 self.wfile.write(payload.encode("utf-8"))
-                self.wfile.flush()
-            except Exception:
-                pass
-            # Also emit an answer event with a fallback message so the
-            # client doesn't get stuck on a spinner waiting for `answer`.
-            try:
-                fallback = (
-                    'data: {"event":"answer",'
-                    '"text":"⚠️ Сервер не смог ответить. '
-                    'Попробуй переформулировать запрос или подожди 30 секунд."}\n\n'
-                )
-                self.wfile.write(fallback.encode("utf-8"))
-                self.wfile.write(b'data: {"event":"done"}\n\n')
+                self.wfile.write(b'data: {"event":"done","stop_reason":"tool_error","partial":true}\n\n')
                 self.wfile.flush()
             except Exception:
                 pass
@@ -1129,7 +1277,7 @@ class Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(min(length, MAX_PAYLOAD_BYTES))
         try:
             payload = json.loads(raw or b"{}")
-        except json.JSONDecodeError:
+        except (ValueError, UnicodeError, RecursionError):
             return {}, "bad json"
         if not isinstance(payload, dict):
             return {}, "payload must be a JSON object"
@@ -1137,39 +1285,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def _sanitize_chat_payload(self, payload: dict) -> tuple[str, list, str | None]:
         """Validate + clip question/history. Returns (question, history, err)."""
-        question = (payload.get("question") or "")
-        if not isinstance(question, str):
+        if not isinstance(payload, dict) or not isinstance(payload.get("question", ""), str):
             return "", [], "question must be a string"
-        question = question.strip()
+        question = clean_text(payload.get("question"))
         if not question:
             return "", [], "empty question"
         if len(question) > MAX_QUESTION_CHARS:
             return "", [], (f"question too long ({len(question)} > "
                             f"{MAX_QUESTION_CHARS} chars); split into smaller asks")
-        # Drop control chars except newline / tab — they have no business
-        # in a chat prompt and screw up downstream regex matching.
-        question = "".join(ch for ch in question
-                           if ch in "\n\t" or ord(ch) >= 32)
-
-        history = payload.get("history") or []
-        if not isinstance(history, list):
-            history = []
-        # Cap depth (50 turns is way past any reasonable convo) and total
-        # size (64 KB stops attacker from threading a 10 MB context bomb).
-        if len(history) > MAX_HISTORY_TURNS:
-            history = history[-MAX_HISTORY_TURNS:]
-        total = 0
-        clipped: list = []
-        for item in reversed(history):
-            if not isinstance(item, dict):
-                continue
-            size = len(json.dumps(item, ensure_ascii=False, default=str))
-            if total + size > MAX_HISTORY_BYTES:
-                break
-            clipped.append(item)
-            total += size
-        history = list(reversed(clipped))
-        return question, history, None
+        return question, clean_history(payload.get("history")), None
 
     def do_POST(self):
         # S-B8: reject real chat traffic until warmup completes. nginx
@@ -1206,9 +1330,9 @@ class Handler(BaseHTTPRequestHandler):
                                   "application/json")
             try:
                 from scripts.v2.feedback import record_bad_answer
-            except ImportError as e:
+            except ImportError:
                 return self._send(500,
-                                  json.dumps({"error": f"feedback unavailable: {e}"}),
+                                  json.dumps({"error": "feedback unavailable"}),
                                   "application/json")
             try:
                 ip = (self.headers.get("X-Forwarded-For")
@@ -1226,13 +1350,13 @@ class Handler(BaseHTTPRequestHandler):
                     history=payload.get("history") or [],
                     ip=ip,
                 )
-            except ValueError as e:
+            except ValueError:
                 return self._send(400,
-                                  json.dumps({"error": str(e)}),
+                                  json.dumps({"error": "invalid feedback"}),
                                   "application/json")
-            except Exception as e:
+            except Exception:
                 return self._send(500,
-                                  json.dumps({"error": f"flag failed: {e}"}),
+                                  json.dumps({"error": "feedback unavailable"}),
                                   "application/json")
             return self._send(200,
                               json.dumps({"ok": True, "id": rec["id"]},
@@ -1250,14 +1374,18 @@ class Handler(BaseHTTPRequestHandler):
                               "application/json")
         t0 = time.time()
         try:
-            res = ask(question, history=history)
-        except Exception as e:
-            return self._send(500, json.dumps({"error": f"ask() raised: {e}"}),
+            from scripts.api_loop import final_status, public_event
+            res = public_event(ask(question, history=history))
+            res = {**res, **final_status(
+                res, failed=not isinstance(res.get("answer"), str) or not res["answer"].strip(),
+                optional_miss=any(t.get("ok") is False for t in res.get("tool_calls", [])))}
+        except Exception:
+            return self._send(500, json.dumps({"error": "request failed"}),
                               "application/json")
-        print(f"[chat:v2] {question[:60]!r} → {res['iterations']} iter, "
+        print(f"[chat:v2] {res['iterations']} iter, "
               f"{len(res['tool_calls'])} call(s), {res['elapsed_sec']}s "
               f"(wall {time.time()-t0:.1f}s)", file=sys.stderr)
-        return self._send(200, json.dumps(res, ensure_ascii=False, default=str),
+        return self._send(200, public_json(res),
                           "application/json; charset=utf-8")
 
 
@@ -1351,7 +1479,7 @@ def _warmup():
         t = _time.perf_counter()
         _model = _os.environ.get("WC_LLM_MODEL", "qwen3:14b")
         _host = _os.environ.get("OLLAMA_HOST", "http://ollama:11434")
-        # 1-token generate: loads the runner into VRAM (keep_alive=-1) at the
+        # A short generate loads the runner into VRAM (keep_alive=-1) at the
         # num_ctx enrich/renderer use, computing no enrichment. Mirrors the
         # enrich call's options so the shared wordcracker:v2 runner isn't
         # rebuilt on a ctx flip when the first real enrich arrives (S-P2).
@@ -1363,10 +1491,15 @@ def _warmup():
             "options": {"temperature": 0, "num_ctx": get_model_ctx(_model)},
             "think": False,
         }, timeout=60)
+        _wresp.raise_for_status()
+        from scripts.v2.llm_response import final_text, response_body
+        completion = response_body(_wresp)
+        if not final_text(completion, generate=True):
+            raise ValueError("incomplete warmup response")
         try:
             from scripts.v2.observability import log_llm_latency
             log_llm_latency("warmup", _model, get_model_ctx(_model),
-                            _wresp.json())
+                            completion)
         except Exception:
             pass
         print(f"[chat] ollama {_model} warmed in {_time.perf_counter()-t:.1f}s "

@@ -291,7 +291,7 @@ class EnrichWordViewContract(unittest.TestCase):
             "related_forms": [], "cognates": [], "derived_from": [],
             "_cached": False, "_lookup_ms": 5.0,
         }
-        with mock.patch("scripts.learning_tools.enrich_word",
+        with mock.patch("scripts.v2.word_annotations.enrich_word",
                          return_value=v1):
             r = enrich_word(word="amiable")
         self.assertTrue(r.ok)

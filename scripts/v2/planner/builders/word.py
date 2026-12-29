@@ -7,10 +7,13 @@ Phase 4 / T4 (REMEDIATION_BRIEF) — extracted from plan.py.
 """
 from __future__ import annotations
 
+from scripts.v2.patterns.registry import WORD_TREND_RE
+
 from scripts.v2.planner.entities import Entities
 from scripts.v2.planner.builders._common import (
     PlanStep,
     QueryPlan,
+    _need_book,
     _need_word,
     _scope_dict_or_clarify,
     _scope_from,
@@ -18,9 +21,37 @@ from scripts.v2.planner.builders._common import (
 )
 
 
+@_with_copyright_check
 def _plan_word_contexts(e: Entities) -> QueryPlan:
     if not e.word:
         return _need_word(e)
+    example = (e.raw_misc or {}).get("usage_example")
+    if example:
+        # The exact sentence selects the sense and is part of the
+        # annotation cache key. Unrelated passages can use another sense.
+        return QueryPlan(
+            intent="word_contexts", entities=e,
+            steps=[PlanStep(tool="enrich_word", args={
+                "word": e.word, "contexts": [example], "target_lang": "ru",
+            })],
+            expected_cost="medium",
+            explain=f"enrich_word({e.word}) with the supplied sentence",
+        )
+    if e.book_id or e.book_title:
+        # Never broaden a request for one title to all works by its
+        # author or to the global word card.
+        if not e.book_id or e.multi_book_ids or e.multi_book_titles:
+            clarification = _need_book(e)
+            clarification.authoritative_clarify = True
+            return clarification
+        return QueryPlan(
+            intent="word_contexts", entities=e,
+            steps=[PlanStep(tool="hybrid_search", args={
+                "query": e.word, "pg_id": e.book_id, "k": min(e.top_n or 5, 12),
+            })],
+            expected_cost="cheap",
+            explain=f"exact contexts in {e.book_id}",
+        )
     if e.author_regex:
         # Phase 4 — fan-out invariant. Single primary step + marker;
         # router clones for `multi_author_regex[:3]`. (E5 root cause:
@@ -178,8 +209,7 @@ _MULTI_WORD_TIMELINE_RE = None
 def _detect_multi_word_timeline(raw: str, primary: str | None) -> list[str]:
     """Sprint 18 — Round 8 C5: «timeline telephone+automobile+aeroplane»
     or «timeline telephone, automobile, aeroplane» — capture all bare
-    lowercase Latin tokens chained by «+» or «,». Cap at 5 to bound
-    wall-clock. Returns deduped list ordered by appearance, with the
+    lowercase Latin tokens chained by «+» or «,». Keep one extra word to detect overflow. Returns deduped list ordered by appearance, with the
     primary entity word first if present."""
     import re
     global _MULTI_WORD_TIMELINE_RE
@@ -213,7 +243,7 @@ def _detect_multi_word_timeline(raw: str, primary: str | None) -> list[str]:
             continue
         out.append(t)
         seen.add(t)
-        if len(out) >= 5:
+        if len(out) > 50:
             break
     return out
 
@@ -256,9 +286,10 @@ def _plan_word_timeline(e: Entities) -> QueryPlan:
         for q, q2 in (('"', '"'), ('«', '»'), ('"', '"'),
                        ("'", "'"), ("'", "'"))
     ))
-    use_trend_default = trend_query and not word_in_quotes
+    specific = e.word and (word_in_quotes or WORD_TREND_RE.search(raw_lc))
+    use_trend_default = trend_query and not specific
 
-    if e.year_from and not e.year_to:
+    if e.year_from and not e.year_to and not specific:
         tool_name = ("words_appearing_after" if rise_direction
                       else "words_disappearing_after")
         return QueryPlan(
@@ -286,28 +317,33 @@ def _plan_word_timeline(e: Entities) -> QueryPlan:
                     f"direction={'rise' if rise_direction else 'drop'} "
                     f"(year_to inferred as cutoff)",
         )
-    # Sprint 18 — multi-word timeline (Round 8 C5). Emit N parallel
-    # word_freq_timeline calls; renderer plots them side by side.
+    # A single scan shares the same dates and denominators across targets.
     raw = (e.raw_misc or {}).get("raw_text") or ""
+    bucket_years = 10 if "десятилети" in raw_lc or "decade" in raw_lc else 25
     multi_words = _detect_multi_word_timeline(raw, e.word)
+    if len(multi_words) > 50:
+        return QueryPlan("word_timeline", e, [], needs_clarify=True, authoritative_clarify=True,
+                         clarify_question="Выберите до 50 слов. / Please select up to 50 words.")
     if len(multi_words) > 1:
-        steps = [PlanStep(
-            tool="word_freq_timeline",
-            args={"word": w, "bucket_years": 25},
-            optional=(i > 0),  # primary required, secondaries best-effort
-        ) for i, w in enumerate(multi_words[:5])]
-        return QueryPlan(
-            intent="word_timeline", entities=e,
-            steps=steps,
-            expected_cost="medium",
-            explain=(f"word_freq_timeline × {len(multi_words[:5])} "
-                     f"({', '.join(multi_words[:5])})"),
-        )
+        args = {"words": multi_words, "bucket_years": bucket_years}
+        if e.year_from is not None or e.year_to is not None:
+            args.update(year_from=e.year_from, year_to=e.year_to)
+        return QueryPlan("word_timeline", e, [PlanStep("word_freq_timelines", args)],
+                         explain=f"Shared timeline scan for {len(multi_words)} words")
     if e.word:
+        notes = []
+        if e.year_from or e.year_to:
+            notes.append(
+                f"Покажи динамику слова в запрошенном интервале "
+                f"{e.year_from or '…'}–{e.year_to or '…'} по доступным "
+                f"{bucket_years}-летним периодам. Отметь пересечение границ и фактическую "
+                "основу датировки. Не выдумывай годовые значения."
+            )
         return QueryPlan(
             intent="word_timeline", entities=e,
             steps=[PlanStep(tool="word_freq_timeline",
-                            args={"word": e.word, "bucket_years": 25})],
+                            args={"word": e.word, "bucket_years": bucket_years})],
+            render_notes=notes,
             expected_cost="medium",
             explain=f"word_freq_timeline({e.word})",
         )

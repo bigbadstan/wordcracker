@@ -42,6 +42,14 @@ class TestXlsxNumericCellIsNumber:
         assert all(isinstance(v, int) for v in values)
         assert sorted(values) == [9, 10, 100]
 
+    def test_literal_text_never_becomes_formula_or_excel_error(self):
+        tables = [{"tool": "words", "columns": ["=label", "count"],
+                   "rows": [["=word", 9], ["#N/A", 10]]}]
+        sheet = _load(tables_to_xlsx(tables))["words"]
+        assert [(c.value, c.data_type) for c in sheet["A"]] == [
+            ("=label", "s"), ("=word", "s"), ("#N/A", "s")]
+        assert sheet["B2"].data_type == "n"
+
 
 class TestSheetNames:
     def test_truncated_to_31(self):

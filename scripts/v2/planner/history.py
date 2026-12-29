@@ -20,6 +20,8 @@ import re
 from dataclasses import replace
 from typing import Any
 
+from scripts.v2.patterns.registry import POS_CORRECTION_RE, READING_CORRECTION_RE
+
 from scripts.v2.planner.entities import (
     AUTHOR_ALIASES, KNOWN_BOOKS, Entities, extract,
 )
@@ -347,7 +349,15 @@ def _is_context_swap(text: str) -> bool:
     """True iff this is an author/book swap follow-up («теперь у X»,
     «а у X»). Used to inherit prior intent while overriding entities
     with what the new turn explicitly named."""
+    if re.search(r"\bсейчас\s*[?!.]*\s*$", text, re.I):
+        text = re.sub(r"\bсейчас\s*[?!.]*\s*$", "", text, flags=re.I)
     return bool(_CONTEXT_SWAP_TRIGGERS.search(text))
+
+
+def local_followup_plan(question: str, history: list[dict] | None):
+    """Resolve explicit operations on the last visible result before LLM planning."""
+    from scripts.v2.planner.followups import resolve
+    return resolve(question, history or [])
 
 
 def is_expansion_followup(text: str) -> bool:
@@ -546,6 +556,65 @@ _FOLLOWUP_INTENT_RULES = [
 ]
 
 
+def scope_correction(text: str, history: list[dict] | None) -> tuple[str, Entities] | None:
+    """Walk only consecutive user corrections. Stop at the first new topic."""
+    # A short, resolved title swap after book frequency is unambiguous.
+    # Preserve only the operation and filters. Never copy the old book ID.
+    swap = re.fullmatch(r"\s*(?:а|теперь)\s+в\s+(.+?)\s*[?!.]*\s*", text, re.I)
+    if history and swap:
+        current = extract(text)
+        if (current.book_id and current.book_title
+                and current.book_title.casefold() == swap[1].strip('«»“”"').casefold()):
+            from scripts.v2.planner.intent import classify
+            from scripts.v2.planner.builders._common import _ngram_n_from_text
+            previous = next((m.get("content") or "" for m in reversed(history)
+                             if m.get("role") == "user"), "")
+            if classify(previous).label == "author_top_words" and _ngram_n_from_text(previous) == 1:
+                prior = extract(previous)
+                if prior.book_id:
+                    return "author_top_words", prior
+    pos = POS_CORRECTION_RE.search(text)
+    if not history or not (pos or READING_CORRECTION_RE.search(text)):
+        return None
+    from scripts.v2.planner.intent import classify
+    changes = []
+    for msg in reversed(history):
+        if msg.get("role") != "user":
+            continue
+        prior = msg.get("content") or ""
+        if pos:
+            if POS_CORRECTION_RE.search(prior):
+                continue
+            if classify(prior).label == "book_vocab":
+                return "book_vocab", extract(prior)
+            return None
+        if READING_CORRECTION_RE.search(prior):
+            changes.append(prior)
+            continue
+        label = classify(prior).label
+        if label != "learning_books" and not (
+            label == "learning" and ("книг" in text.lower() or "роман" in text.lower())
+        ):
+            return None
+        base = extract(prior)
+        for change in reversed(changes):
+            base = _apply_reading_change(extract(change), base)
+        return "learning_books", base
+    return None
+
+
+def _apply_reading_change(current: Entities, prior: Entities) -> Entities:
+    return replace(
+        current,
+        cefr=current.cefr or (prior.cefr if not current.level else None),
+        level=current.level or prior.level,
+        lang_hint=current.lang_hint or prior.lang_hint,
+        country=current.country or prior.country,
+        exclude_archaic=current.exclude_archaic or prior.exclude_archaic,
+        top_n=current.top_n or prior.top_n,
+    )
+
+
 def infer_followup_intent(text: str,
                           history: list[dict] | None = None) -> str | None:
     """If `text` looks like a follow-up with implicit intent, return it.
@@ -558,6 +627,9 @@ def infer_followup_intent(text: str,
     их по количеству упоминаний» after a fresh `affinity_by_author` table
     used to clarify-out.
     """
+    correction = scope_correction(text, history)
+    if correction:
+        return correction[0]
     # W-1 v2 (2026-05-24) — canonical-format reply to author-clarify.
     # «Marlowe, Christopher» / «Doyle, Arthur Conan» as a bare turn
     # right after an ambiguous-surname clarify must REPLAY the prior
@@ -719,6 +791,15 @@ def merge_with_history(current: Entities, history: list[dict] | None,
     surfaces as user-deceptive wrong answers, Round 8 C3-2 returned
     Shakespeare for «теперь у Марло»). The unresolved name is parked
     in raw_misc for the planner / clarify renderer to surface."""
+    correction = scope_correction(text, history)
+    if correction:
+        label, prior = correction
+        if label == "author_top_words":
+            return replace(current, pos_filter=prior.pos_filter, top_n=prior.top_n)
+        if label == "book_vocab":
+            return replace(current, book_id=prior.book_id, book_title=prior.book_title,
+                           top_n=prior.top_n)
+        return _apply_reading_change(current, prior)
     if not history or not _looks_like_followup(text):
         return current
     prior = _scan_history_for_entities(history)

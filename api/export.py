@@ -45,8 +45,14 @@ def tables_to_xlsx(tables: list[dict]) -> bytes:
         for t in tables:
             df = pd.DataFrame(t.get("rows") or [],
                               columns=t.get("columns") or None)
-            df.to_excel(writer, sheet_name=sheet_name(t.get("tool"), used),
-                        index=False)
+            name = sheet_name(t.get("tool"), used)
+            df.to_excel(writer, sheet_name=name, index=False)
+            # The API accepts literal data, never executable expressions.
+            # openpyxl infers formulas and error codes even in column names.
+            for row in writer.sheets[name].iter_rows():
+                for cell in row:
+                    if cell.data_type in ("f", "e"):
+                        cell.data_type = "s"
     return buf.getvalue()
 
 

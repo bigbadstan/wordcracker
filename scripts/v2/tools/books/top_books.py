@@ -1,4 +1,4 @@
-"""v2 top_books_by_downloads + top_books_by_recency + book_emotion_profile."""
+"""Book rankings and emotion profiles."""
 from __future__ import annotations
 
 import sys
@@ -8,12 +8,77 @@ _REPO = Path(__file__).resolve().parents[3]
 if str(_REPO) not in sys.path:
     sys.path.insert(0, str(_REPO))
 
+from scripts.json_output import finite_numbers
 from scripts.v2.tool_registry import tool
 from scripts.v2._types import Coverage, ToolResult, ToolWarning
 from scripts.v2.contracts import v1_contract
 from scripts.v2.contracts.schemas import (
     V1TopBooksByDownloads, V1TopBooksByRecency, V1BookEmotionProfile,
 )
+
+
+@tool(
+    name="top_books_by_country",
+    category="books",
+    description="Книги по скачиваниям с фильтром страны автора (ISO-2) и языка текста.",
+    input_schema={
+        "type": "object",
+        "properties": {
+            "country": {"type": "string", "description": "ISO-2, e.g. GB or US"},
+            "top": {"type": "integer", "minimum": 1, "maximum": 100},
+            "lang": {"type": "string", "description": "default en"},
+            "author_regex": {"type": "string"},
+        },
+        "required": ["country"],
+    },
+    requires=[], cost="cheap", cacheable=False,
+)
+def top_books_by_country(country: str, top: int = 20, lang: str = "en",
+                         author_regex: str | None = None) -> ToolResult:
+    """Filter *before* taking the pool. Never fall back to the global list.
+
+    Use the existing corpus selector, whose geo index is refreshed by mtime.
+    The row format matches top_books_by_downloads for pg_id@rank injection.
+    """
+    import pandas as pd
+    from scripts.rag_tools import _authors_geo_df, _select_books
+
+    name = "top_books_by_country"
+    cc = country.strip().upper() if isinstance(country, str) else ""
+    query = {"country": cc, "lang": lang, "top": top, "author_regex": author_regex}
+    if (len(cc) != 2 or not cc.isascii() or not cc.isalpha()
+            or type(top) is not int or not 1 <= top <= 100):
+        return ToolResult.fail(name, "invalid_args",
+                               "Нужны код страны ISO-2 и число книг от 1 до 100.",
+                               query=query)
+    geo = _authors_geo_df()
+    if geo is None or not geo["country_code"].eq(cc).any():
+        return ToolResult.fail(name, "not_found",
+                               f"Нет данных о привязке авторов к стране {cc}.",
+                               query=query)
+    books = _select_books(author_regex or ".*", lang=lang, country=cc).copy()
+    books["downloads"] = pd.to_numeric(books["downloads"], errors="coerce")
+    # Missing downloads are unknown, not zero. Repeated geo/catalogue
+    # rows for one edition must not occupy multiple places in the pool.
+    books = books[books["id"].fillna("").str.fullmatch(r"PG[0-9]+")
+                  & books["downloads"].between(0, 2**63 - 1)]
+    books = books.sort_values(["downloads", "id"], ascending=[False, True]).drop_duplicates("id")
+    ranked = books.head(top)
+    rows = [
+        {"id": row.id, "title": row.title if pd.notna(row.title) else None,
+         "author": row.author if pd.notna(row.author) else None,
+         "downloads": int(row.downloads)}
+        for row in ranked.itertuples(index=False)
+    ]
+    result = ToolResult.success(
+        tool=name, query=query,
+        data={"top_n": top, "lang": lang, "country": cc,
+              "author_regex": author_regex, "top": rows},
+        coverage=Coverage(books_matched=len(rows), books_total=len(books)),
+    )
+    _attach_top_books_view(result, rows, metric="downloads", top=top,
+                           author_regex=author_regex)
+    return result
 
 
 @tool(
@@ -34,14 +99,14 @@ from scripts.v2.contracts.schemas import (
     requires=[],
     cost="cheap",
     cacheable=True,
-    wrapper_version="v2-phase2-contract",
+    wrapper_version="v3-finite-metadata",
 )
 @v1_contract(v1_fn="scripts.rag_tools.top_books_by_downloads",
              schema=V1TopBooksByDownloads)
 def top_books_by_downloads(top: int = 20, lang: str = "en",
                            author_regex: str | None = None) -> ToolResult:
     from scripts.rag_tools import top_books_by_downloads as _v1
-    raw = _v1(top=top, lang=lang, author_regex=author_regex)
+    raw = finite_numbers(_v1(top=top, lang=lang, author_regex=author_regex))
     query = {"top": top, "lang": lang, "author_regex": author_regex}
     if isinstance(raw, dict) and raw.get("error"):
         return ToolResult.fail(tool="top_books_by_downloads",
@@ -80,7 +145,7 @@ def top_books_by_downloads(top: int = 20, lang: str = "en",
     requires=[],
     cost="cheap",
     cacheable=True,
-    wrapper_version="v2-phase2-contract",
+    wrapper_version="v3-finite-metadata",
 )
 @v1_contract(v1_fn="scripts.rag_tools.top_books_by_recency",
              schema=V1TopBooksByRecency)
@@ -88,7 +153,7 @@ def top_books_by_recency(top: int = 20, lang: str = "en",
                          author_regex: str | None = None,
                          metric: str = "pg_id") -> ToolResult:
     from scripts.rag_tools import top_books_by_recency as _v1
-    raw = _v1(top=top, lang=lang, author_regex=author_regex, metric=metric)
+    raw = finite_numbers(_v1(top=top, lang=lang, author_regex=author_regex, metric=metric))
     query = {"top": top, "lang": lang, "author_regex": author_regex,
              "metric": metric}
     if isinstance(raw, dict) and raw.get("error"):
@@ -191,10 +256,9 @@ def _attach_top_books_view(result, rows, *, metric: str, top: int,
             if not isinstance(r, dict):
                 continue
             # V1TopBooksByDownloads / V1TopBooksByRecency row_keys:
-            # id, title, author, downloads, author_birth, pub_year, pg_id.
-            v = r.get(metric)
-            if v is None:
-                v = r.get("downloads") if metric != "pub_year" else r.get("pub_year")
+            # The edition ID lives under 'id'. A download count cannot
+            # substitute for an absent PG identifier.
+            v = r.get("id") if metric == "pg_id" else r.get(metric)
             view_rows.append({
                 "rank": i,
                 "title": r.get("title") or "—",

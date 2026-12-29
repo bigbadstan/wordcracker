@@ -166,6 +166,76 @@ def word_freq_timeline(word: str, bucket_years: int = 25,
 
 
 @tool(
+    name="word_freq_timelines", category="words",
+    description=(
+        "Частоты заданных английских слов в общих временных интервалах. "
+        "Годы включительно. auto использует год публикации, при его отсутствии — "
+        "год рождения автора плюс 30 лет. Интервалы с менее чем тремя книгами пропускаются."
+    ),
+    input_schema={
+        "type": "object",
+        "properties": {
+            "words": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 100},
+                      "minItems": 1, "maxItems": 50},
+            "bucket_years": {"type": "integer", "minimum": 1, "maximum": 100},
+            "basis": {"type": "string", "enum": ["auto", "birth_plus_30", "pub_year"]},
+            "year_from": {"type": "integer"},
+            "year_to": {"type": "integer"},
+        },
+        "required": ["words"],
+    },
+    cost="heavy", cacheable=True, wrapper_version="v1-batched-counts",
+)
+def word_freq_timelines(words: list[str], bucket_years: int = 25, basis: str = "auto",
+                        year_from: int | None = None, year_to: int | None = None) -> ToolResult:
+    """Share the period denominators across all targets without reordering them."""
+    from scripts.rag_tools import _timeline_scan
+
+    query = {"words": words, "bucket_years": bucket_years, "basis": basis,
+             "year_from": year_from, "year_to": year_to}
+    if (not isinstance(words, list) or not 1 <= len(words) <= 50
+            or any(not isinstance(w, str) or not w.strip() or len(w) > 100
+                   or len(w.split()) != 1 for w in words)
+            or type(bucket_years) is not int or not 1 <= bucket_years <= 100
+            or basis not in ("auto", "birth_plus_30", "pub_year")
+            or any(y is not None and type(y) is not int for y in (year_from, year_to))
+            or (year_from is not None and year_to is not None and year_from > year_to)):
+        return ToolResult.fail("word_freq_timelines", "invalid_args",
+                               "Expected 1–50 single words, a valid basis and ordered years.", query=query)
+
+    try:
+        data = _timeline_scan(words, bucket_years, 3, "en",
+                              "birth" if basis == "birth_plus_30" else basis,
+                              year_from, year_to)
+    except TimeoutError:
+        raise
+    except (OSError, ValueError, KeyError):
+        return ToolResult.fail("word_freq_timelines", "internal",
+                               "Timeline source could not be read reliably.", query=query)
+    data["basis"] = basis
+    for series in data["timelines"]:
+        series["timeline"], _ = _normalize_timeline_rows(series["timeline"])
+    warnings = []
+    if data["books_missing"]:
+        warnings.append(ToolWarning("missing_counts", "Книги без доступных частот исключены.",
+                                    {"books": data["books_missing"]}))
+    if data["missing_periods"] or not data["books_reported"]:
+        warnings.append(ToolWarning("sparse_periods",
+                                    "Нет данных или меньше трёх книг в интервале. Частота не определена."))
+    if data["books_with_proxy"]:
+        warnings.append(ToolWarning("proxy_dates",
+                                    "Часть дат оценена по году рождения автора плюс 30 лет.",
+                                    {"books": data["books_with_proxy"]}))
+    if (year_from is not None and year_from < 1500) or (year_to is not None and year_to > 2030):
+        warnings.append(ToolWarning("date_coverage", "Доступны только даты в пределах 1500–2030 годов."))
+    return ToolResult.success(
+        "word_freq_timelines", data, query=query, warnings=warnings,
+        coverage=Coverage(books_matched=data["books_used"], books_total=data["books_matched"],
+                          tokens_analyzed=data["total_tokens"]),
+    )
+
+
+@tool(
     name="words_disappearing_after",
     category="words",
     description="Слова, которые резко вышли из употребления после заданного года.",

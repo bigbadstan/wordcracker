@@ -103,42 +103,43 @@ class WhoWroteBibliographic(unittest.TestCase):
 
 class MultiWordTimeline(unittest.TestCase):
     """Round 8 C5 — «timeline telephone+automobile+aeroplane» now
-    dispatches N parallel word_freq_timeline calls."""
+    dispatches a single word_freq_timelines call."""
 
     def test_plus_separated(self):
         m = int_mod.classify("timeline telephone+automobile+aeroplane")
         e = ent_mod.extract("timeline telephone+automobile+aeroplane")
         p = plan_mod.build(m.label, e)
         self.assertEqual(m.label, "word_timeline")
-        self.assertEqual(len(p.steps), 3)
-        words = [s.args.get("word") for s in p.steps]
+        self.assertEqual(len(p.steps), 1)
+        self.assertEqual(p.steps[0].tool, "word_freq_timelines")
+        words = p.steps[0].args["words"]
         self.assertEqual(words, ["telephone", "automobile", "aeroplane"])
 
     def test_comma_separated(self):
         m = int_mod.classify("timeline telephone, automobile, aeroplane")
         e = ent_mod.extract("timeline telephone, automobile, aeroplane")
         p = plan_mod.build(m.label, e)
-        self.assertEqual(len(p.steps), 3)
+        self.assertEqual(len(p.steps), 1)
+        self.assertEqual(p.steps[0].tool, "word_freq_timelines")
 
     def test_when_appeared_multi(self):
         m = int_mod.classify("когда появились telephone, automobile, aeroplane")
         # No longer eaten by book_pub_year — appears-rule + word_timeline
         self.assertEqual(m.label, "word_timeline")
 
-    def test_caps_at_5(self):
-        """If user lists 7 words, plan caps at 5."""
-        e = Entities(word=None,
-                     raw_misc={"raw_text":
-                                 "timeline a+b+c+d+e+f+g"})
+    def test_more_than_five_targets(self):
+        words = "sky sea river moon sun star rain".split()
+        e = Entities(raw_misc={"raw_text": "timeline " + "+".join(words)})
         p = plan_mod.build("word_timeline", e)
-        self.assertLessEqual(len(p.steps), 5)
+        self.assertEqual(len(p.steps), 1)
+        self.assertEqual(p.steps[0].args["words"], words)
 
-    def test_primary_required_secondaries_optional(self):
+    def test_all_targets_required(self):
         e = ent_mod.extract("timeline telephone+automobile")
         p = plan_mod.build("word_timeline", e)
-        self.assertEqual(len(p.steps), 2)
+        self.assertEqual(len(p.steps), 1)
         self.assertFalse(p.steps[0].optional)
-        self.assertTrue(p.steps[1].optional)
+        self.assertEqual(p.steps[0].args["words"], ["telephone", "automobile"])
 
     def test_single_word_unchanged(self):
         """«когда появилось слово radio» — single word_freq_timeline."""

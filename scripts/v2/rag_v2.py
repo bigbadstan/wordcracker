@@ -5,12 +5,11 @@ Pipeline:
   2. extract(entities) — author/book/word/year/country/level/etc
   3. build(plan)       — deterministic tool chain
   4. router.execute*   — runs the plan
-  5. renderer          — LLM converts ToolResults into a final answer
+  5. renderer          — supported tables bind directly to tool data
+  6. review            — audit the final text, with an LLM critic for prose
 
-The LLM is only invoked at step 5 (renderer) and as a fallback at step 1
-when WC_PLANNER_LLM_FALLBACK=on. Tool selection is *not* delegated to the
-LLM — that's what removes the Q11-style "narrates plan, never calls tool"
-failure mode.
+Rules handle common questions. The model can resolve missing entities,
+plan compound queries and follow-ups, and explain non-tabular outputs.
 
 Exposes ask() and ask_stream() with the same shapes v1 emits so chat_server
 can route /api/chat/stream?engine=v2 to this module."""
@@ -36,6 +35,8 @@ from scripts.v2.planner import intent as int_mod
 from scripts.v2.planner import plan as plan_mod
 from scripts.v2.planner import router as router_mod
 from scripts.v2._types import ToolResult
+from scripts.v2.evidence_render import render_evidence
+from scripts.v2.render_stream import RenderCancelled, RenderStreamError, read_render
 
 # Register v2 tools (decorator side effects).
 from scripts.v2 import tools as _tools  # noqa: F401
@@ -71,7 +72,7 @@ RENDER_PROMPT = """Тебя зовут {name}. Ты — литературный
     - **Тем более запрещено** придумывать третье число, которого нет ни в data, ни в запросе пользователя (Stan-class hallucination 2026-05-19: user request=100, data top_returned=19, renderer написал «50» — ни одно из них).
     - **АБСОЛЮТНО ЗАПРЕЩЕНО противоречие «таблица из N строк ↔ возвращено 0 / X слов» где X≠N.** Stan 2026-05-20: renderer показал таблицу из 30 прилагательных и при этом написал в footer «было возвращено 0 слов, хотя запрашивалось 30». Это абсурдный self-contradiction. Если ты построил таблицу — count = len(table rows). НИКАКИХ «возвращено 0» в footer когда таблица не пустая. Если таблица пустая — пиши «список пустой / не найдено» и не строй таблицу вовсе.
     - Если хочешь упомянуть оба числа для прозрачности — формулируй явно: «запросил 100, после фильтра имён собственных / OOV-токенов осталось 19». Это окей и часто полезно.
-    - Numeric audit и critic в любом случае поймают расхождение — но это пост-фактум, и пользователь уже прочитал кривой ответ. Лучше написать правду сразу.
+    - Проверка чисел может пропустить расхождение. Сверь значение с нужной строкой и метрикой.
 
 15. **Метрики — направление и интерпретация ВСЕГДА из tool data, не из общих знаний.** Если в data есть поле `metric_explanations` — используй его описание direction/scale/interpret буквально, не выдумывай. Базовые правила направления (Stan Round 11 B2 hard-block — renderer писал обратное про Burrows Delta):
     - **Burrows Delta** — это РАССТОЯНИЕ стилометрическое. **LOWER value = MORE similar style** (ближе по стилю). НИКОГДА не пиши «чем выше delta, тем сильнее влияние» — это неверно. Stevenson 0.4385 ближе к Doyle чем Twain 0.6021.
@@ -148,7 +149,7 @@ Tool trace тебе передан как JSON. Каждая запись — {{
 # `classify_and_extract` for entity-only LLM help.
 _INTENTS_REQUIRING_ENTITIES = {
     "author_vocab":      ("author_regex",),
-    "author_top_words":  ("author_regex",),
+    "author_top_words":  ("author_regex", "book_id", "book_title"),
     "author_compare":    ("author_regex",),
     "author_closest":    ("author_regex",),
     "author_influences": ("author_regex",),
@@ -402,7 +403,7 @@ def _collect_render_instructions(results: list[ToolResult]) -> list[str]:
     years), and cosine=0 cases land on the user with the right caveat."""
     notes: list[str] = []
     for r in results:
-        if not isinstance(r.data, dict):
+        if not r.ok or not isinstance(r.data, dict):
             continue
         note = r.data.get("_render_note")
         if isinstance(note, str) and note.strip():
@@ -745,7 +746,7 @@ def _llm_render(question: str, plan: plan_mod.QueryPlan,
                 ollama_host: str,
                 history: list[dict] | None = None,
                 cancel_event=None,
-                on_delta=None) -> tuple[str, dict]:
+                on_delta=None, request_budget=None) -> tuple[str, dict]:
     """Send one /api/chat call with the render prompt + tool data. No tools.
 
     S6 webapp — `on_delta(piece: str)` surfaces render deltas to the
@@ -784,21 +785,7 @@ def _llm_render(question: str, plan: plan_mod.QueryPlan,
         "user_upload_ids":        upload_sample,
         "copyright_book_via_upload": is_copyright_upload,
         "copyright_book_title":      copyright_title,
-        "tool_results": [
-            {
-                "tool": r.tool,
-                "query": r.query,
-                "data": r.data,
-                "warnings": [{"code": w.code, "message": w.message}
-                             for w in r.warnings],
-                "coverage": {"books_matched": r.coverage.books_matched,
-                             "books_total": r.coverage.books_total},
-                "ok": r.ok,
-                "error": ({"type": r.error.type, "message": r.error.message}
-                          if r.error else None),
-            }
-            for r in results
-        ],
+        "tool_results": [_prompt_record(r) for r in results],
     }
 
     # W-3 (2026-05-23) — strip all-empty columns from tool_results before
@@ -809,14 +796,16 @@ def _llm_render(question: str, plan: plan_mod.QueryPlan,
     # ships. See _normalize_payload_tool_results docstring for scope.
     summary_payload = _normalize_payload_tool_results(summary_payload)
 
-    # Sprint 22+ alpha5 — Token Budget Layer. Adaptive shrink before
-    # send to Ollama. Replaces alpha4 hard-capped _truncate_for_render
-    # which used magic numbers irrespective of actual ctx pressure.
-    # Budget = ctx - headroom (default 1500 for response). When fits,
-    # zero work. When over, ladder kicks in. When ladder exhausts,
-    # report.fits=False — we log WARN but still attempt (phase-1
-    # transitional; phase-4 will hard-fail).
+    # The system prompt alone can take several thousand tokens. Reserve
+    # space for it, the question, message framing, and the output before
+    # shrinking tool data. The bridge, not this client, adds reasoning
+    # tokens to num_predict. Do not charge for them twice on the wire.
+    system_text = RENDER_PROMPT.format(name=ASSISTANT_NAME)
     budget = TokenBudget(model=model)
+    fixed_input = budget.estimate(system_text) + budget.estimate(question) + 96
+    visible_tokens = min(3072, max(1024, budget.ctx // 6))
+    reasoning_reserve = min(1500, budget.ctx // 10)
+    budget.headroom = fixed_input + visible_tokens + reasoning_reserve
     summary_payload, shrink_report = budget.shrink_to_fit(summary_payload)
     if shrink_report.actions:
         log.info("renderer shrink applied: %s (initial=%d → final=%d, "
@@ -824,14 +813,12 @@ def _llm_render(question: str, plan: plan_mod.QueryPlan,
                  shrink_report.actions, shrink_report.initial_tokens,
                  shrink_report.final_tokens, shrink_report.budget,
                  shrink_report.utilization_pct())
-    if not shrink_report.fits:
-        log.warning("renderer payload STILL over budget after ladder "
-                    "exhausted: %s (estimate=%d, budget=%d)",
-                    shrink_report.actions, shrink_report.final_tokens,
-                    shrink_report.budget)
+    if (not shrink_report.fits
+            or shrink_report.final_tokens + budget.headroom > budget.ctx):
+        raise RenderStreamError("context exhausted")
 
     messages = [
-        {"role": "system", "content": RENDER_PROMPT.format(name=ASSISTANT_NAME)},
+        {"role": "system", "content": system_text},
         {"role": "user", "content": question},
         {"role": "user",
          "content": "Tool data:\n```json\n"
@@ -854,7 +841,8 @@ def _llm_render(question: str, plan: plan_mod.QueryPlan,
         # (typically 8192 for qwen3:14b). With WC_OLLAMA_NUM_CTX set
         # (env or default 16384 in MODEL_CTX_DEFAULTS), we get a
         # bigger window and matching budget.
-        "options": {"temperature": temp, "num_ctx": budget.ctx},
+        "options": {"temperature": temp, "num_ctx": budget.ctx,
+                    "num_predict": visible_tokens},
         "think": False,
     }
     # S-P2b — stream the render so an orphaned generation (client dropped
@@ -867,43 +855,17 @@ def _llm_render(question: str, plan: plan_mod.QueryPlan,
     if cancel_event is None:
         cancel_event = threading.Event()
     payload["stream"] = True
-    parts: list[str] = []
-    last_obj: dict = {}
+    if _expired(request_budget):
+        return _deadline_answer(question, plan, results)
+    timeout = min(120, max(0.01, request_budget.remaining_s())) if request_budget else 120
     resp = requests.post(f"{ollama_host}/api/chat", json=payload,
-                         stream=True, timeout=120)
-    try:
-        resp.raise_for_status()
-        for raw in resp.iter_lines():
-            if cancel_event.is_set():
-                resp.close()
-                raise RenderCancelled("client disconnected during render")
-            if not raw:
-                continue
-            try:
-                obj = json.loads(raw)
-            except (ValueError, TypeError):
-                continue
-            last_obj = obj
-            piece = (obj.get("message") or {}).get("content") or ""
-            if piece:
-                parts.append(piece)
-                if on_delta is not None:
-                    try:
-                        on_delta(piece)
-                    except Exception:
-                        # A broken delta consumer must not kill the render:
-                        # the full text is still assembled from `parts`.
-                        log.exception("render on_delta consumer failed")
-                        on_delta = None
-    finally:
-        resp.close()
-    body = last_obj or {}
+                         stream=True, timeout=timeout)
+    text, body = read_render(resp, _RenderStop(cancel_event, request_budget), on_delta)
     try:
         from scripts.v2.observability import log_llm_latency
         log_llm_latency("renderer", model, budget.ctx, body)
     except Exception:
         pass
-    text = "".join(parts).strip()
     meta = {
         "prompt_tokens": body.get("prompt_eval_count"),
         "eval_tokens":   body.get("eval_count"),
@@ -942,7 +904,15 @@ def _v5_pipeline_envelope(question: str, *, engine: str = "v2"):
         return None
 
 
-def _v5_budget_from_envelope(envelope, *, intent_label: str | None = None):
+def _planning_open(envelope, cancel_event=None):
+    """The initial wall clock also applies between separate planner calls."""
+    if cancel_event is not None and cancel_event.is_set():
+        return False
+    return (not envelope or time.perf_counter() - envelope["t0"] <
+            envelope["budget"].wall_clock_s)
+
+
+def _v5_budget_from_envelope(envelope, *, intent_label: str | None = None, steps=()):
     """v5 Phase 5 — derive a RequestBudget for the router from the v5
     envelope. Returns None when envelope absent → router runs unbounded
     (legacy behaviour preserved when flag off).
@@ -960,7 +930,12 @@ def _v5_budget_from_envelope(envelope, *, intent_label: str | None = None):
         return None
     try:
         from scripts.v2 import budget as _b
-        b = _b.RequestBudget.for_intent(intent_label)
+        single_tool = steps[0].tool if len(steps) == 1 else None
+        # A free-form DAG label can describe a comparison in any language.
+        # The batched tool always scans the same corpus once.
+        if single_tool == "word_freq_timelines":
+            intent_label = "word_timeline"
+        b = _b.RequestBudget.for_intent(intent_label, single_tool=single_tool)
         # Phase 5: anchor budget clock to envelope start so remaining_s()
         # automatically subtracts planner / entity-resolution elapsed time.
         # dispatch chokepoint uses min(spec.timeout_s, budget.remaining_s)
@@ -1073,6 +1048,117 @@ def _has_useful_data(r: ToolResult) -> bool:
     return bool(data)
 
 
+def _executed_results(results: list[ToolResult]) -> list[ToolResult]:
+    """Keep rank placeholders in the plan, but never count them as calls."""
+    return [r for r in results if not any(w.code == "inject_shortfall" for w in r.warnings)]
+
+
+def _public_tool_summary(result: ToolResult) -> str:
+    """A failed tool can carry a backend exception, path or request body."""
+    if result.ok:
+        return result.to_llm_string(max_chars=240)
+    return {
+        "timeout": "Время ожидания истекло.",
+        "not_found": "Данные не найдены.",
+        "invalid_args": "Нужно уточнить параметры запроса.",
+        "rate_limited": "Сервис перегружен.",
+    }.get(result.error.type if result.error else None, "Не удалось получить данные.")
+
+
+def _prompt_record(r: ToolResult) -> dict:
+    """The renderer and reviewer get only public evidence and safe failures."""
+    if not r.ok:
+        skipped = any(w.code == "inject_shortfall" for w in r.warnings)
+        code = "inject_shortfall" if skipped else (r.error.type if r.error else "internal")
+        message = "Нет строки для этого шага." if skipped else _public_tool_summary(r)
+        return {"tool": r.tool, "ok": False, "query": r.query, "data": None,
+                "error": {"type": code, "message": message},
+                "warnings": [{"code": code, "message": message}]}
+    return {"tool": r.tool, "ok": True, "query": r.query, "data": r.data,
+            "coverage": {"books_matched": r.coverage.books_matched,
+                         "books_total": r.coverage.books_total},
+            "warnings": [{"code": w.code, "message": w.message} for w in r.warnings],
+            "error": None}
+
+
+def _expired(request_budget):
+    return request_budget is not None and request_budget.remaining_s() <= 0
+
+
+class _RenderStop:
+    """Allow read_render to close its socket when a stream outlives the request."""
+
+    def __init__(self, event, request_budget):
+        self.event, self.request_budget = event, request_budget
+
+    def is_set(self):
+        if _expired(self.request_budget):
+            raise TimeoutError("request deadline exceeded")
+        return self.event.is_set()
+
+
+def _execution_status(rr, request_budget):
+    if rr.budget_exceeded or _expired(request_budget):
+        rr.budget_exceeded = True
+        return True, "max_iterations"
+    failed = [e for e in rr.events if e.kind == "step_done" and not e.result.ok]
+    if failed and (any(not e.optional for e in failed) or not any(r.ok for r in rr.results)):
+        return True, "tool_error"
+    return bool(failed), "complete"
+
+
+def _final_status(rr, request_budget, verdict, answer, render_meta):
+    partial, reason = _execution_status(rr, request_budget)
+    if (reason == "complete" and (not answer.strip() or
+            render_meta.get("fallback_reason") not in (None, "tools_returned_no_data"))):
+        partial, reason = True, "tool_error"
+    if partial and verdict.public_verified is True:
+        verdict.status = "inconclusive"
+    return partial, reason
+
+
+def _deadline_answer(question, plan, results):
+    """Bounded fallback. Never ask the model to interpret an unfinished plan."""
+    exact = render_evidence(plan, results, question=question)
+    text = "Истекло время выполнения запроса. Расчёт не завершён."
+    if exact:
+        text += "\n\n" + exact
+    else:
+        available = [_tool_data_brief(r) for r in results if _has_useful_data(r)]
+        if available:
+            text += "\n\n" + "\n".join(f"- {line}" for line in available[:5])
+    return text, {"fallback_reason": "deadline"}
+
+
+def _stream_execution(plan, dag, report, request_budget, cancel_event, stream_render):
+    if dag:
+        ordered = router_mod._spec_mod.topological_order(dag)
+        yield {"event": "v4_plan", "intent_hint": plan.intent, "rationale": dag.rationale,
+               "steps": [{"id": s.id, "tool": s.tool, "args": s.args, "needs": s.needs}
+                         for s in ordered],
+               "total": len(ordered), "render_hint": dag.render_hint,
+               "elapsed_s": round(report.elapsed_s, 2), "attempts": report.attempts}
+    else:
+        yield {"event": "plan", "total": len(plan.steps),
+               "steps": [{"tool": s.tool, "args": s.args} for s in plan.steps]}
+    for event in router_mod.iter_execution(
+            dag or plan, budget=request_budget, cancel_event=cancel_event):
+        if cancel_event.is_set():
+            return
+        if isinstance(event, router_mod.RouterResult):
+            return event
+        common = {"name": event.tool, "step_idx": event.step_idx, "total": len(plan.steps)}
+        if event.kind == "step_start":
+            yield {"event": "tool_call", "args": event.args, **common}
+        elif event.kind == "step_skip":
+            yield {"event": "tool_skip", "reason": event.reason, **common}
+        elif event.kind == "step_done":
+            tr = event.result
+            yield {"event": "tool_result", "ok": tr.ok, "ms": tr.runtime_ms,
+                   "optional": event.optional, "summary": _public_tool_summary(tr),
+                   **common, **({"_result": tr} if stream_render else {})}
+
+
 def _dispatch_render(
     question: str,
     plan: plan_mod.QueryPlan,
@@ -1083,20 +1169,18 @@ def _dispatch_render(
     history: list[dict] | None = None,
     cancel_event=None,
     on_delta=None,
+    request_budget=None,
+    evidence_only=False,
 ) -> tuple[str, dict]:
-    """Single render path: `_llm_render` (RENDER_PROMPT + free-form LLM).
-
-    W-6 follow-up (2026-05-24) — guard against the «raw JSON in chat»
-    failure mode (Stan «примеры слова factory» prod): when no tool
-    returned usable rows, short-circuit to `_friendly_render_error`
-    instead of pushing the empty/errored payload through the LLM.
-    qwen3:14b on a bare error envelope frequently dumped the JSON
-    literal back into the answer; the friendly path produces a clean
-    Russian sentence + whatever partial data exists.
-
-    Phase 1 (2026-05-22) — the v5 typed renderer / prose-binder branches
-    (gated WC_V5_RENDERER / WC_V5_PROSE, never on in prod) were deleted.
-    No alternative renderer to dispatch to."""
+    """Use exact tool values when possible. Fall back to prose for open questions."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise RenderCancelled("cancelled before render")
+    if evidence_only or _expired(request_budget):
+        return _deadline_answer(question, plan, results)
+    if results and not _detect_user_uploads(results)[0]:
+        exact = render_evidence(plan, results, question=question)
+        if exact is not None:
+            return exact, {"deterministic": True, "view_type": "evidence"}
     if results and not any(_has_useful_data(r) for r in results):
         # Build a synthetic exception so `_friendly_render_error` can
         # pick a human-readable lead. Prefer the first concrete tool
@@ -1113,21 +1197,65 @@ def _dispatch_render(
         err = _ToolPipelineEmpty(reason)
         meta = {"fallback_reason": "tools_returned_no_data"}
         return _friendly_render_error(err, results), meta
+    if _expired(request_budget):
+        return _deadline_answer(question, plan, results)
     return _llm_render(
         question, plan, results,
         model=model, ollama_host=ollama_host,
         history=history,
-        cancel_event=cancel_event,
+        cancel_event=cancel_event, request_budget=request_budget,
         on_delta=on_delta,
     )
 
 
-class RenderCancelled(Exception):
-    """Raised inside _llm_render when cancel_event fires (client dropped
-    the SSE mid-render). Caught quietly in ask_stream — NOT surfaced to
-    the user as an error. Its job is to break the blocking Ollama read
-    and close the socket so the single runner slot frees. (S-P2b)"""
-    pass
+def _render_source(intent, meta):
+    if intent == "introduction":
+        return "static"
+    if meta.get("fallback_reason"):
+        return "fallback"
+    return "evidence" if meta.get("deterministic") else "model"
+
+
+def _review_render(answer, results, intent, host, render_meta):
+    """One audit path for direct and SSE consumers.
+
+    Static help and failures aren't claims about the corpus. Exact tables
+    still pass through the deterministic guards but shouldn't be reviewed
+    against an LLM's lossy, truncated copy of the same evidence.
+    """
+    if intent == "introduction" or render_meta.get("fallback_reason"):
+        return (answer, critic_mod.CriticVerdict.trust(),
+                audit_mod.AuditReport.trust("static or fallback"),
+                critic_mod.OperationClaimReport([]),
+                critic_mod.ClaimedVsShownReport([], []))
+
+    records = [
+        {**_prompt_record(r),
+         "_view_filter_values": _harvest_view_filter_values(r.view) if r.ok else {}}
+        for r in results
+    ]
+    answer = sanitizer_mod.strip_service_lines(answer)
+    op = critic_mod.audit_operation_claims(answer, records)
+    answer = critic_mod.suppress_operation_claims(answer, op)
+    shown = critic_mod.audit_claimed_vs_shown(answer)
+    answer = critic_mod.suppress_partial_filter_claims(answer, shown)
+    etym = critic_mod.audit_etymology_claims(answer, records)
+    answer = critic_mod.suppress_etymology_claims(answer, etym)
+    quotes = critic_mod.audit_example_quotes(answer, records)
+    answer = critic_mod.suppress_unsupported_quotes(answer, quotes)
+
+    if render_meta.get("deterministic") or render_meta.get("partial"):
+        verdict = critic_mod.CriticVerdict.trust()
+    else:
+        verdict = critic_mod.review(answer, records, intent=intent, ollama_host=host)
+        answer = critic_mod.annotate_answer(answer, verdict)
+    report = audit_mod.audit_numbers(answer, records, intent=intent)
+    answer = audit_mod.repair_with_audit(answer, report)
+    if report.has_issues() and verdict.public_verified is True:
+        # The critic reviewed the pre-repair answer. It cannot certify the
+        # replacement, and the original contradicted the numeric evidence.
+        verdict.status = "inconclusive"
+    return answer, verdict, report, op, shown
 
 
 class _ToolPipelineEmpty(Exception):
@@ -1149,7 +1277,7 @@ def ask(
 ) -> dict:
     """Run the planner pipeline. Returns a v1-compatible dict.
 
-    {"answer", "tool_calls", "iterations", "model", "elapsed_sec", "intent"}
+    {"answer", "tool_calls", "iterations", "model", "elapsed_sec", "intent", "stop_reason"}
     """
     t0 = time.perf_counter()
     # v5 Phase 5 — optional envelope (trace + budget). None when flag off.
@@ -1166,6 +1294,7 @@ def ask(
         if prev:
             return {
                 "answer": prev,
+                "stop_reason": "complete",
                 "tool_calls": [],
                 "iterations": 0,
                 "model": model,
@@ -1177,6 +1306,7 @@ def ask(
         # No prior — fall through to clarify
         return {
             "answer": "Пока нечего повторить — задай свой первый вопрос.",
+            "stop_reason": "complete",
             "tool_calls": [],
             "iterations": 0,
             "model": model,
@@ -1198,12 +1328,19 @@ def ask(
     # When flag is off, the rules path continues exactly as before.
     v4_followup_used = False
     v4_followup_report = None
-    if history and history_mod._looks_like_followup(question):
+    dag = None
+    local_plan = history_mod.local_followup_plan(question, history)
+    correction = None if local_plan else history_mod.scope_correction(question, history)
+    if local_plan is not None:
+        plan = local_plan
+        entities = plan.entities
+        intent = int_mod.IntentMatch(label=plan.intent, confidence=1.0, matched_pattern="local-followup")
+    elif history and not correction and history_mod._looks_like_followup(question):
         try:
             from scripts.v2.planner import llm_planner as _llmp
         except ImportError:
             _llmp = None
-        if _llmp is not None and _llmp.LLM_PLANNER_ENABLED:
+        if _llmp is not None and _llmp.LLM_PLANNER_ENABLED and _planning_open(_v5_env):
             try:
                 pres = _llmp.plan_query(question, history=history)
             except Exception:
@@ -1212,21 +1349,13 @@ def ask(
             if pres is not None and pres.ok and pres.plan and pres.plan.steps:
                 v4_followup_used = True
                 v4_followup_report = pres
-                rr_v4 = router_mod.execute(
-                    pres.plan,
-                    budget=_v5_budget_from_envelope(
-                        _v5_env, intent_label=pres.plan.intent_hint),
-                )
-                # Build stand-in intent + entities so downstream
-                # observability + render code paths keep working.
+                dag = router_mod.coalesce_timelines(pres.plan)
+                plan = router_mod._spec_stub_query_plan(dag)
+                entities = plan.entities
                 intent = int_mod.IntentMatch(
-                    label=pres.plan.intent_hint or "v4_followup",
-                    confidence=0.9,
+                    label=dag.intent_hint or "v4_followup", confidence=0.9,
                     matched_pattern="v4-followup-llm",
                 )
-                entities = ent_mod.Entities()
-                plan = rr_v4.plan
-                rr = rr_v4
             elif pres is not None and pres.clarify:
                 # Sprint 22+ Round 12 Q11/Q12 fix: v4 LLM-planner returned
                 # clarify on followup. BEFORE accepting it, try the v3
@@ -1291,7 +1420,7 @@ def ask(
                     v4_followup_report = pres
 
     llm_used_for = None
-    if v4_followup_used or (v4_followup_report is not None
+    if local_plan is not None or v4_followup_used or (v4_followup_report is not None
                               and v4_followup_report.clarify is not None):
         # v4 followup path already set intent / entities / plan above.
         # Skip the rules-based pipeline entirely for this turn.
@@ -1305,10 +1434,10 @@ def ask(
         entities = history_mod.merge_with_history(entities, history, question)
         # Follow-up intent inference: if the user's phrasing implies a specific
         # intent (e.g. «приведи примеры» → word_contexts), override clarify so
-        # the planner can route to a real tool. Only kicks in for clarify-class
-        # responses so explicit intents still win.
-        if intent.label == "clarify":
-            inferred = history_mod.infer_followup_intent(question, history)
+        # the planner can route to a real tool. A scoped change like
+        # «Теперь B2» also takes precedence over the bare-level rule.
+        if correction or intent.label == "clarify":
+            inferred = correction[0] if correction else history_mod.infer_followup_intent(question, history)
             if inferred:
                 intent = int_mod.IntentMatch(label=inferred, confidence=0.75,
                                              matched_pattern="followup-inferred")
@@ -1318,7 +1447,7 @@ def ask(
         # the 35-label taxonomy when rules + history both miss.
         #
         # Sprint 14 round 2 escalation: not just intent, also entities.
-        if intent.label == "clarify":
+        if intent.label == "clarify" and not intent.confidence and _planning_open(_v5_env):
             try:
                 from scripts.v2.planner import llm_intent
                 full = llm_intent.classify_and_extract(question, history)
@@ -1330,7 +1459,7 @@ def ask(
                     llm_used_for = "intent+entities"
             except Exception:
                 pass
-        elif _needs_entity_help(intent.label, entities):
+        elif _needs_entity_help(intent.label, entities) and _planning_open(_v5_env):
             try:
                 from scripts.v2.planner import llm_intent
                 full = llm_intent.classify_and_extract(question, history)
@@ -1357,7 +1486,7 @@ def ask(
     # LLM planner fallback. Without this guard, v4 sees
     # needs_clarify=True and overrides our clarify with a generic
     # top_books plan.
-    _skip_v4_planner = bool(getattr(plan, "authoritative_clarify", False))
+    _skip_v4_planner = local_plan is not None or bool(getattr(plan, "authoritative_clarify", False))
     if (plan.needs_clarify and not v4_followup_used
             and v4_followup_report is None
             and not _skip_v4_planner):
@@ -1365,7 +1494,7 @@ def ask(
             from scripts.v2.planner import llm_planner as _llmp
         except ImportError:
             _llmp = None
-        if _llmp is not None and _llmp.LLM_PLANNER_ENABLED:
+        if _llmp is not None and _llmp.LLM_PLANNER_ENABLED and _planning_open(_v5_env):
             try:
                 pres = _llmp.plan_query(question, history=history)
             except Exception:
@@ -1374,15 +1503,10 @@ def ask(
             if pres is not None and pres.ok and pres.plan and pres.plan.steps:
                 v4_planner_used = True
                 v4_planner_report = pres
-                rr_v4 = router_mod.execute(
-                    pres.plan,
-                    budget=_v5_budget_from_envelope(
-                        _v5_env, intent_label=pres.plan.intent_hint),
-                )
-                # Adopt the v4 router result; downstream render/critic
-                # treats it like any other ToolResult set.
-                plan = rr_v4.plan
-                rr = rr_v4
+                dag = router_mod.coalesce_timelines(pres.plan)
+                plan = router_mod._spec_stub_query_plan(dag)
+                intent = int_mod.IntentMatch(label=plan.intent, confidence=0.9,
+                                             matched_pattern="v4-llm")
             elif pres is not None and pres.clarify:
                 # Sprint 22+ Round 12: when v4 main-planner gives up,
                 # try v3 rules (infer_followup_intent) before accepting
@@ -1427,7 +1551,7 @@ def ask(
                     plan.clarify_question = pres.clarify
                     v4_planner_report = pres
 
-    if plan.needs_clarify and not v4_planner_used:
+    if plan.needs_clarify and not v4_planner_used and _planning_open(_v5_env):
         clarify_answer = plan.clarify_question or "Уточни запрос."
         # v3.0 Phase A3: detect «unknown author candidate» in the query —
         # capitalized tokens that LOOK like an author surname but weren't
@@ -1469,6 +1593,7 @@ def ask(
         })
         return {
             "answer": clarify_answer,
+            "stop_reason": "complete",
             "tool_calls": [],
             "iterations": 0,
             "model": model,
@@ -1503,6 +1628,7 @@ def ask(
         })
         return {
             "answer": plan.out_of_scope_reason,
+            "stop_reason": "complete",
             "tool_calls": [],
             "iterations": 0,
             "model": model,
@@ -1514,16 +1640,14 @@ def ask(
             "intent_confidence": intent.confidence,
         }
 
-    # Skip router if EITHER v4 path already produced results (followup
-    # path runs early; main v4 path runs after rules clarify).
-    if not v4_planner_used and not v4_followup_used:
-        rr = router_mod.execute(
-            plan,
-            budget=_v5_budget_from_envelope(_v5_env, intent_label=intent.label),
-        )
+    request_budget = _v5_budget_from_envelope(
+        _v5_env, intent_label=intent.label, steps=plan.steps)
+    rr = router_mod.execute(dag or plan, budget=request_budget)
+    plan = rr.plan
+    partial, stop_reason = _execution_status(rr, request_budget)
 
     render_meta: dict = {}
-    if intent.label == "introduction":
+    if intent.label == "introduction" and not rr.budget_exceeded:
         # Skip LLM — return the static intro the user expects.
         answer = _intro_text()
     else:
@@ -1531,7 +1655,8 @@ def ask(
             answer, render_meta = _dispatch_render(
                 question, plan, rr.results,
                 model=model, ollama_host=ollama_host,
-                history=history,
+                history=history, request_budget=request_budget,
+                evidence_only=rr.budget_exceeded,
             )
         except Exception as e:
             log.exception("renderer LLM failed")
@@ -1541,80 +1666,21 @@ def ask(
             # GPU dropped). Build a user-friendly message that says
             # WHAT happened + the partial tool results so the user
             # gets value even when Ollama is unhealthy.
+            render_meta = {"fallback_reason": type(e).__name__}
             answer = _friendly_render_error(e, rr.results)
 
-    # ---- Sprint 6.1: critic pass ----
-    # Verify the rendered answer against tool_results. Only annotates when
-    # the critic flagged something; silent on a clean answer.
-    critic_summary_records = [
-        {"tool": r.tool, "ok": r.ok, "data": r.data,
-         # E17 (2026-05-22) — include r.query so numeric_audit treats
-         # filter values (min_corpus_count=200, top=30, etc) as legitimate
-         # numbers. Stan «Dorian Gray ADJ» bug: empty_state said «при
-         # min_corpus_count=200» and audit flagged 200 as «not in data»
-         # because query field was hidden in the harvest path.
-         "query": r.query,
-         "coverage": {"books_matched": r.coverage.books_matched,
-                      "books_total": r.coverage.books_total},
-         "warnings": [{"code": w.code, "message": w.message} for w in r.warnings],
-         # E17 — view-side filter values rendered by template_executor's
-         # empty_state block («Применённые фильтры: min_corpus_count=200»)
-         # also need to count as «in data».
-         "_view_filter_values": _harvest_view_filter_values(r.view),
-        }
-        for r in rr.results
-    ]
-    # B115 (R-27 WP3) — deterministic scrub of render-service
-    # instructions the LLM may have parroted («requested top=30 …
-    # renderer must say 27», «ACTUAL COUNT…»). Runs BEFORE the guards
-    # so they audit the user-visible body.
-    answer = sanitizer_mod.strip_service_lines(answer)
-    # WP2b (R-27, 2026-06-10) — claimed-operation guard BEFORE the LLM
-    # critic: a filter claim no tool performed (af384edfae2d: «после
-    # фильтрации имён собственных…» when only pos_filter was passed) is
-    # excised deterministically, so the critic reviews the honest body.
-    op_report = critic_mod.audit_operation_claims(
-        answer, critic_summary_records)
-    answer = critic_mod.suppress_operation_claims(answer, op_report)
-    # R-27 WP3 — claimed-vs-shown: a name-filter claim that survived the
-    # evidence check above may still be contradicted by the names
-    # actually visible in the answer's tables («правда, что фильтровали
-    # — ложь, что отфильтровали»). Pure detector pass, no LLM.
-    cvs_report = critic_mod.audit_claimed_vs_shown(answer)
-    answer = critic_mod.suppress_partial_filter_claims(answer, cvs_report)
-    # R-28 B114 — «честный учебный контент»: этимология без
-    # word_etymology-опоры и сочинённые примеры-цитаты вырезаются ДО
-    # LLM-критика (suppress, не warn). enrich_word — FIXTURE_EXEMPT
-    # LLM-генерация; фабрикация входила через ДАННЫЕ инструмента, и
-    # evidence-модель WP2b её пропускала.
-    etym_report = critic_mod.audit_etymology_claims(
-        answer, critic_summary_records)
-    answer = critic_mod.suppress_etymology_claims(answer, etym_report)
-    quote_report = critic_mod.audit_example_quotes(
-        answer, critic_summary_records)
-    answer = critic_mod.suppress_unsupported_quotes(answer, quote_report)
+    render_meta["partial"] = partial or _expired(request_budget)
+    answer, verdict, audit_report, op_report, cvs_report = _review_render(
+        answer, rr.results, intent.label, ollama_host, render_meta)
 
-    verdict = critic_mod.review(
-        answer, critic_summary_records, intent=intent.label,
-        ollama_host=ollama_host,
-    )
-    answer = critic_mod.annotate_answer(answer, verdict)
-
-    # Sprint 16 Phase D — programmatic numeric audit. Runs after the
-    # critic LLM pass so its footer attaches to the same answer body.
-    # WP2b — repair-or-suppress (was warn-only annotate): fabricated
-    # counts are substituted with the known truth, unbacked numbers are
-    # excised; un-repairable items keep the old 📊 warn footer.
-    audit_report = audit_mod.audit_numbers(
-        answer, critic_summary_records, intent=intent.label,
-    )
-    answer = audit_mod.repair_with_audit(answer, audit_report)
-
+    executed = _executed_results(rr.results)
+    partial, stop_reason = _final_status(
+        rr, request_budget, verdict, answer, render_meta)
     tool_calls = [
         {"name": r.tool, "args": r.query,
-         "result_summary": r.to_llm_string(max_chars=240),
+         "result_summary": _public_tool_summary(r),
          "ok": r.ok, "runtime_ms": r.runtime_ms}
-        for r in rr.results
+        for r in executed
     ]
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
     obs_mod.log_request({
@@ -1625,10 +1691,13 @@ def ask(
         "tool_calls": [
             {"name": r.tool, "runtime_ms": r.runtime_ms,
              "ok": r.ok, "cache_hit": r.cache_hit}
-            for r in rr.results
+            for r in executed
         ],
         "total_elapsed_ms": elapsed_ms,
-        "critic_verified": verdict.verified,
+        "critic_verified": verdict.public_verified,
+        "critic_status": verdict.status,
+        "render_source": _render_source(intent.label, render_meta),
+        "render_failure": render_meta.get("fallback_reason"),
         "critic_unsupported_n": len(verdict.unsupported_claims),
         "numeric_audit_mismatches": len(audit_report.mismatches),
         # WP2b (R-27) — how many claimed-but-not-performed operation
@@ -1672,13 +1741,15 @@ def ask(
     })
     return {
         "answer": answer,
+        "stop_reason": stop_reason, "partial": partial,
         "tool_calls": tool_calls,
-        "iterations": len(rr.results),
+        "iterations": len(executed),
         "critic": {
-            "verified": verdict.verified,
+            "verified": verdict.public_verified, "status": verdict.status,
+            "source": _render_source(intent.label, render_meta),
             "issues_flagged": verdict.has_issues(),
             "unsupported_claims_n": len(verdict.unsupported_claims),
-            "summary": verdict.summary,
+            "summary": verdict.public_summary,
         },
         "model": model,
         "elapsed_sec": round(elapsed_ms / 1000, 2),
@@ -1717,10 +1788,12 @@ def ask_stream(
     """
     if cancel_event is None:
         cancel_event = threading.Event()
-    yield {"event": "start"}
     t0 = time.perf_counter()
     # v5 Phase 5 — optional envelope (trace + budget). None when flag off.
     _v5_env = _v5_pipeline_envelope(question, engine="v2")
+    yield {"event": "start"}
+    if cancel_event.is_set():
+        return
 
     # Sprint 22+ Round 12 post-deploy — «повтори / repeat» short-circuit
     # (stream variant). Same defense as ask() — no LLM, no router, no
@@ -1733,7 +1806,7 @@ def ask_stream(
         yield {"event": "answer", "text": text}
         yield {"event": "done", "tool_calls": [], "iterations": 0,
                "elapsed_sec": round(time.perf_counter() - t0, 2),
-               "intent": "repeat"}
+               "intent": "repeat", "stop_reason": "complete", "partial": False}
         return
 
     # Sprint 20+ — v4 LLM planner takes the followup path. See `ask()`
@@ -1741,12 +1814,19 @@ def ask_stream(
     # only difference is event emission order.
     v4_followup_used = False
     v4_followup_report = None
-    if history and history_mod._looks_like_followup(question):
+    dag = None
+    local_plan = history_mod.local_followup_plan(question, history)
+    correction = None if local_plan else history_mod.scope_correction(question, history)
+    if local_plan is not None:
+        plan = local_plan
+        entities = plan.entities
+        intent = int_mod.IntentMatch(label=plan.intent, confidence=1.0, matched_pattern="local-followup")
+    elif history and not correction and history_mod._looks_like_followup(question):
         try:
             from scripts.v2.planner import llm_planner as _llmp
         except ImportError:
             _llmp = None
-        if _llmp is not None and _llmp.LLM_PLANNER_ENABLED:
+        if _llmp is not None and _llmp.LLM_PLANNER_ENABLED and _planning_open(_v5_env, cancel_event):
             try:
                 pres = _llmp.plan_query(question, history=history)
             except Exception:
@@ -1755,42 +1835,13 @@ def ask_stream(
             if pres is not None and pres.ok and pres.plan and pres.plan.steps:
                 v4_followup_used = True
                 v4_followup_report = pres
-                rr_v4 = router_mod.execute(
-                    pres.plan,
-                    budget=_v5_budget_from_envelope(
-                        _v5_env, intent_label=pres.plan.intent_hint),
-                )
+                dag = router_mod.coalesce_timelines(pres.plan)
+                plan = router_mod._spec_stub_query_plan(dag)
+                entities = plan.entities
                 intent = int_mod.IntentMatch(
-                    label=pres.plan.intent_hint or "v4_followup",
-                    confidence=0.9,
+                    label=dag.intent_hint or "v4_followup", confidence=0.9,
                     matched_pattern="v4-followup-llm",
                 )
-                entities = ent_mod.Entities()
-                plan = rr_v4.plan
-                results = rr_v4.results
-                # Emit v4_plan event + replay step events
-                yield {"event": "intent", "label": intent.label,
-                       "confidence": intent.confidence,
-                       "explain": plan.explain, "via": "v4_followup"}
-                yield {"event": "v4_plan",
-                       "intent_hint": pres.plan.intent_hint or "v4_followup",
-                       "rationale": pres.plan.rationale,
-                       "steps": [{"id": s.id, "tool": s.tool,
-                                   "args": s.args, "needs": s.needs}
-                                  for s in pres.plan.steps],
-                       "render_hint": pres.plan.render_hint,
-                       "elapsed_s": round(pres.elapsed_s, 2),
-                       "attempts": pres.attempts}
-                for ev in rr_v4.events:
-                    if ev.kind == "step_start":
-                        yield {"event": "tool_call", "name": ev.tool,
-                               "args": ev.args}
-                    elif ev.kind == "step_done" and ev.result is not None:
-                        tr = ev.result
-                        yield {"event": "tool_result", "name": ev.tool,
-                               "ms": tr.runtime_ms, "ok": tr.ok,
-                               "summary": tr.to_llm_string(max_chars=240),
-                               **({"_result": tr} if stream_render else {})}
             elif pres is not None and pres.clarify:
                 # Sprint 22+ Round 12 Q11/Q12: v3 rules fallback before
                 # accepting v4 clarify. Same logic as the non-stream path.
@@ -1846,20 +1897,20 @@ def ask_stream(
                         explain="v4 LLM planner clarify on followup (stream)",
                     )
 
-    if not v4_followup_used and (v4_followup_report is None
+    if local_plan is None and not v4_followup_used and (v4_followup_report is None
                                   or v4_followup_report.clarify is None):
         intent = int_mod.classify(question)
         entities = ent_mod.extract(question)
         entities = history_mod.merge_with_history(entities, history, question)
-        if intent.label == "clarify":
-            inferred = history_mod.infer_followup_intent(question, history)
+        if correction or intent.label == "clarify":
+            inferred = correction[0] if correction else history_mod.infer_followup_intent(question, history)
             if inferred:
                 intent = int_mod.IntentMatch(label=inferred, confidence=0.75,
                                              matched_pattern="followup-inferred")
     # LLM fallback for free-form phrasings (Sprint 13/14). Skip when v4
     # followup already produced something.
-    if (not v4_followup_used and v4_followup_report is None
-            and intent.label == "clarify"):
+    if (local_plan is None and not v4_followup_used and v4_followup_report is None
+            and intent.label == "clarify" and not intent.confidence and _planning_open(_v5_env, cancel_event)):
         try:
             from scripts.v2.planner import llm_intent
             full = llm_intent.classify_and_extract(question, history)
@@ -1870,7 +1921,8 @@ def ask_stream(
                 _merge_llm_entities(entities, full)
         except Exception:
             pass
-    elif _needs_entity_help(intent.label, entities):
+    elif (local_plan is None and not v4_followup_used and _needs_entity_help(intent.label, entities)
+          and _planning_open(_v5_env, cancel_event)):
         try:
             from scripts.v2.planner import llm_intent
             full = llm_intent.classify_and_extract(question, history)
@@ -1878,14 +1930,10 @@ def ask_stream(
                 _merge_llm_entities(entities, full)
         except Exception:
             pass
-    if not v4_followup_used and (v4_followup_report is None
+    if local_plan is None and not v4_followup_used and (v4_followup_report is None
                                   or v4_followup_report.clarify is None):
         plan = plan_mod.build(intent.label, entities)
 
-    if not v4_followup_used:
-        # Don't double-emit «intent» when v4 followup already streamed it
-        yield {"event": "intent", "label": intent.label,
-               "confidence": intent.confidence, "explain": plan.explain}
 
     # v4 LLM planner — mirror the rag_v2.ask() wiring for the SSE path.
     # Stan 2026-05-19 discovered v4 wasn't firing on prod because chat-
@@ -1898,7 +1946,7 @@ def ask_stream(
     v4_planner_report = None
     # B-R17-1 stage3.2 v3 — mirror the ask() guard: skip v4 LLM planner
     # when rules-path emits authoritative clarify (ambiguous surname).
-    _skip_v4_planner = bool(getattr(plan, "authoritative_clarify", False))
+    _skip_v4_planner = local_plan is not None or bool(getattr(plan, "authoritative_clarify", False))
     if (plan.needs_clarify and not v4_followup_used
             and v4_followup_report is None
             and not _skip_v4_planner):
@@ -1906,7 +1954,7 @@ def ask_stream(
             from scripts.v2.planner import llm_planner as _llmp
         except ImportError:
             _llmp = None
-        if _llmp is not None and _llmp.LLM_PLANNER_ENABLED:
+        if _llmp is not None and _llmp.LLM_PLANNER_ENABLED and _planning_open(_v5_env, cancel_event):
             try:
                 pres = _llmp.plan_query(question, history=history)
             except Exception:
@@ -1915,42 +1963,19 @@ def ask_stream(
             if pres is not None and pres.ok and pres.plan and pres.plan.steps:
                 v4_planner_used = True
                 v4_planner_report = pres
-                # Execute the DAG once: stream events + collect results
-                # for renderer / critic in a single pass (don't double-
-                # dispatch via the polymorphic execute_stream + execute).
-                rr = router_mod.execute(
-                    pres.plan,
-                    budget=_v5_budget_from_envelope(
-                        _v5_env, intent_label=pres.plan.intent_hint),
-                )
-                results = rr.results
-                plan = rr.plan  # stub QueryPlan with v4 intent label
-                yield {"event": "v4_plan",
-                       "intent_hint": pres.plan.intent_hint or "v4_llm_plan",
-                       "rationale": pres.plan.rationale,
-                       "steps": [{"id": s.id, "tool": s.tool,
-                                   "args": s.args, "needs": s.needs}
-                                  for s in pres.plan.steps],
-                       "render_hint": pres.plan.render_hint,
-                       "elapsed_s": round(pres.elapsed_s, 2),
-                       "attempts": pres.attempts}
-                # Replay per-step events so SSE consumers see the
-                # familiar tool_call / tool_result shape.
-                for ev in rr.events:
-                    if ev.kind == "step_start":
-                        yield {"event": "tool_call", "name": ev.tool,
-                               "args": ev.args}
-                    elif ev.kind == "step_done" and ev.result is not None:
-                        tr = ev.result
-                        yield {"event": "tool_result", "name": ev.tool,
-                               "ms": tr.runtime_ms, "ok": tr.ok,
-                               "summary": tr.to_llm_string(max_chars=240),
-                               **({"_result": tr} if stream_render else {})}
+                dag = router_mod.coalesce_timelines(pres.plan)
+                plan = router_mod._spec_stub_query_plan(dag)
+                intent = int_mod.IntentMatch(label=plan.intent, confidence=0.9,
+                                             matched_pattern="v4-llm")
             elif pres is not None and pres.clarify:
                 plan.clarify_question = pres.clarify
                 v4_planner_report = pres
 
-    if plan.needs_clarify and not v4_planner_used:
+    if cancel_event.is_set():
+        return
+    yield {"event": "intent", "label": intent.label, "confidence": intent.confidence,
+           "explain": plan.explain, **({"via": "v4_followup"} if v4_followup_used else {})}
+    if plan.needs_clarify and not v4_planner_used and _planning_open(_v5_env):
         # Sprint 17 fix: ask_stream() never logged failures, so the
         # chat-UI path was invisible to /admin/failed. Stan's 2026-05-19
         # «что сложнее читать ... или Сон в летнюю ночь?» went here and
@@ -1992,6 +2017,7 @@ def ask_stream(
         yield {"event": "clarify", "question": plan.clarify_question or ""}
         yield {"event": "answer", "text": plan.clarify_question or ""}
         yield {"event": "done", "tool_calls": [], "iterations": 0,
+               "stop_reason": "complete", "partial": False, "intent": "clarify",
                "elapsed_sec": round(time.perf_counter() - t0, 2)}
         return
     if plan.out_of_scope_reason:
@@ -2013,50 +2039,28 @@ def ask_stream(
         yield {"event": "out_of_scope", "reason": plan.out_of_scope_reason}
         yield {"event": "answer", "text": plan.out_of_scope_reason}
         yield {"event": "done", "tool_calls": [], "iterations": 0,
+               "stop_reason": "complete", "partial": False, "intent": "out_of_scope",
                "elapsed_sec": round(time.perf_counter() - t0, 2)}
         return
 
-    # Skip the v3 step-execution loop when EITHER v4 path already ran
-    # the DAG — `results` is already populated above.
-    if not v4_planner_used and not v4_followup_used:
-        yield {"event": "plan", "steps": [{"tool": s.tool, "args": s.args}
-                                          for s in plan.steps]}
-
-        results: list[ToolResult] = []
-        # Phase 5: derive budget once so every dispatch in this stream
-        # path respects the per-request envelope (was unbounded — last
-        # known runaway path in the streaming branch).
-        _v5_stream_budget = _v5_budget_from_envelope(
-            _v5_env, intent_label=intent.label)
-        for idx, step in enumerate(plan.steps):
-            # use the same injector logic the non-streaming router uses
-            args = router_mod._inject(step.args, results, step.depends_on,
-                                      step.inject_result_as)
-            if args is None:
-                # R-28 B121 — rank-indexed injection has no source row:
-                # skip the step (no dispatch), mirror router.execute.
-                # Both SSE clients ignore unknown event kinds.
-                placeholder, reason = router_mod._skip_for_empty_injection(
-                    plan, step, results)
-                results.append(placeholder)
-                yield {"event": "tool_skip", "name": step.tool,
-                       "reason": reason}
-                continue
-            if cancel_event.is_set():
-                return
-            yield {"event": "tool_call", "name": step.tool, "args": args}
-            from scripts.v2.tool_registry import dispatch
-            tr = dispatch(step.tool, args, budget=_v5_stream_budget)
-            results.append(tr)
-            yield {"event": "tool_result", "name": step.tool,
-                   "ms": tr.runtime_ms, "ok": tr.ok,
-                   "summary": tr.to_llm_string(max_chars=240),
-                   **({"_result": tr} if stream_render else {})}
-            if not tr.ok and not step.optional:
-                break
+    if cancel_event.is_set():
+        return
+    request_budget = _v5_budget_from_envelope(
+        _v5_env, intent_label=intent.label, steps=plan.steps)
+    rr = yield from _stream_execution(
+        plan, dag, v4_followup_report if v4_followup_used else v4_planner_report,
+        request_budget, cancel_event, stream_render)
+    if rr is None or cancel_event.is_set():
+        return
+    plan = rr.plan
+    results = rr.results
+    partial, stop_reason = _execution_status(rr, request_budget)
+    if rr.budget_exceeded:
+        yield {"event": "budget_exceeded"}
 
     # Renderer
     render_meta: dict = {}
+    executed = _executed_results(results)
     if skip_render:
         # S6 data_only — raw tables straight to the client, no LLM render
         # pass, no critic/audit (nothing to review). Saves a full qwen3
@@ -2070,7 +2074,7 @@ def ask_stream(
             "tool_calls": [
                 {"name": r.tool, "runtime_ms": r.runtime_ms,
                  "ok": r.ok, "cache_hit": r.cache_hit}
-                for r in results
+                for r in executed
             ],
             "total_elapsed_ms": int((time.perf_counter() - t0) * 1000),
             "answer_truncated": "",
@@ -2082,13 +2086,17 @@ def ask_stream(
         yield {"event": "answer", "text": ""}
         yield {"event": "done", "tool_calls":
                [{"name": r.tool, "args": r.query, "ok": r.ok,
-                 "result_summary": r.to_llm_string(max_chars=240)}
-                for r in results],
-               "iterations": len(results),
+                 "result_summary": _public_tool_summary(r)}
+                for r in executed],
+               "iterations": len(executed),
                "elapsed_sec": round(time.perf_counter() - t0, 2),
-               "intent": intent.label}
+               "intent": intent.label, "partial": partial, "stop_reason": stop_reason}
         return
-    if intent.label == "introduction":
+    if rr.budget_exceeded:
+        answer, render_meta = _dispatch_render(
+            question, plan, results, model=model, ollama_host=ollama_host,
+            evidence_only=True)
+    elif intent.label == "introduction":
         answer = _intro_text()
     else:
         try:
@@ -2114,7 +2122,7 @@ def ask_stream(
                             question, plan, results,
                             model=model, ollama_host=ollama_host,
                             history=history,
-                            cancel_event=cancel_event,
+                            cancel_event=cancel_event, request_budget=request_budget,
                             on_delta=_scrub.feed,
                         )
                     except BaseException as e:  # re-raised on main thread
@@ -2129,12 +2137,19 @@ def ask_stream(
                 _rt = threading.Thread(target=_render_worker, daemon=True,
                                        name="s6-render-stream")
                 _rt.start()
-                while True:
-                    piece = _dq.get()
-                    if piece is None:
-                        break
-                    yield {"event": "render_token", "delta": piece}
-                _rt.join()
+                try:
+                    while True:
+                        piece = _dq.get()
+                        if piece is None:
+                            break
+                        if cancel_event.is_set():
+                            return
+                        yield {"event": "render_token", "delta": piece}
+                except GeneratorExit:
+                    cancel_event.set()
+                    raise
+                finally:
+                    _rt.join()
                 if "err" in box:
                     raise box["err"]
                 answer, render_meta = box["res"]
@@ -2143,7 +2158,7 @@ def ask_stream(
                     question, plan, results,
                     model=model, ollama_host=ollama_host,
                     history=history,
-                    cancel_event=cancel_event,
+                    cancel_event=cancel_event, request_budget=request_budget,
                 )
         except RenderCancelled:
             log.info("ask_stream: render cancelled (client disconnect) — "
@@ -2152,6 +2167,7 @@ def ask_stream(
         except Exception as e:
             # Sprint 21 B104 — soft network-error fix in streaming path.
             log.exception("renderer LLM failed (stream)")
+            render_meta = {"fallback_reason": type(e).__name__}
             answer = _friendly_render_error(e, results)
             # Also yield a structured error event so the UI can render a
             # banner instead of just an in-message error. Client sees this
@@ -2164,53 +2180,15 @@ def ask_stream(
     if cancel_event.is_set():
         return
 
-    # Critic pass — same logic as ask() above. We emit the verdict as its
-    # own SSE event so the UI can show a confidence badge before the final
-    # text lands.
-    critic_records = [
-        {"tool": r.tool, "ok": r.ok, "data": r.data,
-         # B116 (R-27 WP3) — parity with ask(): the stream path never
-         # passed `query` + `_view_filter_values`, so numbers the
-         # renderer echoed from request args / view filters (E17 class)
-         # were «not in data» ONLY on the web-UI path — a stream-only
-         # false-positive source for the numeric repair.
-         "query": r.query,
-         "coverage": {"books_matched": r.coverage.books_matched,
-                      "books_total": r.coverage.books_total},
-         "warnings": [{"code": w.code, "message": w.message} for w in r.warnings],
-         "_view_filter_values": _harvest_view_filter_values(r.view),
-        }
-        for r in results
-    ]
-    # B115 (R-27 WP3) — scrub parroted render-service instructions from
-    # the final body (the streamed deltas were scrubbed in flight above).
-    answer = sanitizer_mod.strip_service_lines(answer)
-    # WP2b (R-27) — claimed-operation guard, mirrors ask(). The final
-    # `answer` event replaces the streamed tokens client-side (done is
-    # the source of truth per docs/webapp.md), so suppression here is
-    # consistent with the existing critic/audit annotate behaviour.
-    op_report = critic_mod.audit_operation_claims(answer, critic_records)
-    answer = critic_mod.suppress_operation_claims(answer, op_report)
-    # R-27 WP3 — claimed-vs-shown guard, mirrors ask().
-    cvs_report = critic_mod.audit_claimed_vs_shown(answer)
-    answer = critic_mod.suppress_partial_filter_claims(answer, cvs_report)
-    # R-28 B114 — honest-learning guards, mirror ask(): этимология без
-    # word_etymology-опоры + сочинённые примеры-цитаты → suppress.
-    etym_report = critic_mod.audit_etymology_claims(answer, critic_records)
-    answer = critic_mod.suppress_etymology_claims(answer, etym_report)
-    quote_report = critic_mod.audit_example_quotes(answer, critic_records)
-    answer = critic_mod.suppress_unsupported_quotes(answer, quote_report)
-
-    verdict = critic_mod.review(answer, critic_records,
-                                intent=intent.label, ollama_host=ollama_host)
-    answer = critic_mod.annotate_answer(answer, verdict)
-
-    # Sprint 16 Phase D — numeric audit (programmatic; no LLM call).
-    # WP2b — repair-or-suppress instead of warn-only annotate.
-    audit_report = audit_mod.audit_numbers(
-        answer, critic_records, intent=intent.label,
-    )
-    answer = audit_mod.repair_with_audit(answer, audit_report)
+    render_meta["partial"] = partial or _expired(request_budget)
+    answer, verdict, audit_report, op_report, cvs_report = _review_render(
+        answer, results, intent.label, ollama_host, render_meta)
+    if cancel_event.is_set():
+        return
+    notified = rr.budget_exceeded
+    partial, stop_reason = _final_status(rr, request_budget, verdict, answer, render_meta)
+    if rr.budget_exceeded and not notified:
+        yield {"event": "budget_exceeded"}
 
     # Sprint 17 fix: mirror ask()'s success-path log_request so the
     # status dashboard sees stream queries (was previously stream-blind).
@@ -2223,10 +2201,13 @@ def ask_stream(
         "tool_calls": [
             {"name": r.tool, "runtime_ms": r.runtime_ms,
              "ok": r.ok, "cache_hit": r.cache_hit}
-            for r in results
+            for r in executed
         ],
         "total_elapsed_ms": elapsed_ms,
-        "critic_verified": verdict.verified,
+        "critic_verified": verdict.public_verified,
+        "critic_status": verdict.status,
+        "render_source": _render_source(intent.label, render_meta),
+        "render_failure": render_meta.get("fallback_reason"),
         "critic_unsupported_n": len(verdict.unsupported_claims),
         "numeric_audit_mismatches": len(audit_report.mismatches),
         # WP2b (R-27) — suppressed claimed-operation count (stream path).
@@ -2262,19 +2243,20 @@ def ask_stream(
     })
 
     yield {"event": "critic",
-           "verified": verdict.verified,
+           "verified": verdict.public_verified, "status": verdict.status,
+           "source": _render_source(intent.label, render_meta),
            "issues_flagged": verdict.has_issues(),
            "unsupported_claims_n": len(verdict.unsupported_claims),
            "numeric_audit_mismatches": len(audit_report.mismatches),
-           "summary": verdict.summary}
+           "summary": verdict.public_summary}
     yield {"event": "answer", "text": answer}
     yield {"event": "done", "tool_calls":
            [{"name": r.tool, "args": r.query, "ok": r.ok,
-             "result_summary": r.to_llm_string(max_chars=240)}
-            for r in results],
-           "iterations": len(results),
+             "result_summary": _public_tool_summary(r)}
+            for r in executed],
+           "iterations": len(executed),
            "elapsed_sec": round(time.perf_counter() - t0, 2),
-           "intent": intent.label}
+           "intent": intent.label, "partial": partial, "stop_reason": stop_reason}
 
 
 # ---------- introduction text (no LLM) ----------
@@ -2320,6 +2302,10 @@ def _short_render_error_message(err: Exception) -> str:
                 "возможно, слово/автор не нашлись в корпусе, либо "
                 "сервис поиска не отозвался. Попробуй переформулировать "
                 "или сузить запрос.")
+    if isinstance(err, RenderStreamError):
+        if str(err) == "context exhausted":
+            return "Для этого объёма данных не хватает контекста. Уточни запрос."
+        return "Модель не вернула полный ответ. Попробуй сократить выборку."
     # Specific friendly variants
     msg = str(err).lower()
     if "timeout" in msg or "timed out" in msg or "readtimeout" in msg:
@@ -2344,7 +2330,7 @@ def _friendly_render_error(err: Exception, results: list[ToolResult]) -> str:
     chat. That IS the «raw JSON in chat» bug Stan reported
     («примеры слова factory» 2026-05-22). The render path is for
     end users, not log inspection. Now: short Russian lead + a tight,
-    tool-aware bullet list (counts / warnings / error.message), with
+    tool-aware bullet list (counts / public error descriptions), with
     NO JSON dump regardless of payload shape.
     """
     short = _short_render_error_message(err)
@@ -2376,11 +2362,7 @@ def _friendly_render_error(err: Exception, results: list[ToolResult]) -> str:
         lines.append("Что произошло по инструментам:")
         lines.append("")
         for r in failed[:5]:
-            reason = (r.error.message if r.error and r.error.message
-                      else "вернулся без данных")
-            # Trim to one short clause; never JSON-dump the details.
-            reason_short = str(reason).strip().splitlines()[0][:200]
-            lines.append(f"- **{r.tool}** — {reason_short}")
+            lines.append(f"- **{r.tool}** — {_public_tool_summary(r)}")
         lines.append("")
     lines.append("Попробуй переформулировать запрос или сузить его.")
     return "\n".join(lines).strip()
@@ -2427,43 +2409,12 @@ _INTRO_PATH = Path(__file__).parent / "intro_text.md"
 def _intro_text() -> str:
     if _INTRO_PATH.exists():
         return _INTRO_PATH.read_text(encoding="utf-8")
-    # Sprint 19+ — meta-question rules route «что за сервис / для кого
-    # / бесплатно / как работает» here. The intro now answers all four
-    # explicitly: what it does, who benefits, pricing, how it works.
     return (
-        f"Меня зовут {ASSISTANT_NAME}. Я **литературный аналитик корпуса "
-        f"Project Gutenberg** — ~55 тыс. книг английской литературы, "
-        f"проиндексированных семантически (ChromaDB) и лексически (FTS5).\n\n"
-        "**Для кого:** исследователи, преподаватели, переводчики, "
-        "редакторы, B2-C1 студенты английского, любители стилометрии. "
-        "Любой кто хочет ответы на вопросы про язык/стиль/частоту/"
-        "эмоции/этимологию в конкретных книгах и у конкретных авторов "
-        "— а не пересказ Википедии.\n\n"
-        "**Бесплатно:** да, это частный исследовательский проект — "
-        "доступ через Basic Auth, без подписок и tracking.\n\n"
-        "**Как работает:** детерминированный pipeline (intent classifier "
-        "→ entity extractor → plan builder → tool router → renderer "
-        "→ critic → numeric audit). Никаких agentic-loop галлюцинаций — "
-        "путь от запроса до ответа предсказуем и читается из логов.\n\n"
-        "**Что умею:**\n\n"
-        "📊 **Стилометрия:** фирменные слова автора (`affinity_by_author`), "
-        "сравнение авторов, биграммы, лексическая разнообразность, "
-        "Burrows Delta attribution и influences.\n\n"
-        "📚 **Книги:** уровень сложности (Flesch+CEFR), архаизмы, "
-        "эмоциональный профиль, фирменные слова книги, кто похожие — "
-        "по жанру / стилю / теме.\n\n"
-        "🔤 **Слова:** контексты, collocates с PMI/NPMI/Dice, "
-        "timeline по эпохам, polysemy, этимология через Wiktionary.\n\n"
-        "🎓 **Изучение:** vocab B1/B2/C1/rare, enrichment с переводом, "
-        "Anki / Markdown / JSON export.\n\n"
-        "🌐 **Корпус:** прогресс индексации, топ-авторы, топ-книги, "
-        "семантический поиск книг по теме.\n\n"
-        "**Примеры запросов:**\n"
-        "• «характерные прилагательные в \"The Picture of Dorian Gray\"»\n"
-        "• «эмоциональный профиль Frankenstein»\n"
-        "• «найди книгу про викторианский Лондон»\n"
-        "• «угадай автора отрывка \"the fog came pouring in...\"»\n"
-        "• «20 слов B2 из Pride and Prejudice»\n\n"
-        "Спрашивай в свободной форме — поймаю смысл и подскажу как "
-        "лучше сформулировать если интент непонятен."
+        f"Я {ASSISTANT_NAME}. Помогаю исследовать книги из **Project Gutenberg**. "
+        "Можно сравнить лексику авторов, найти слово в тексте, посмотреть частоты "
+        "или подобрать книгу по примерному уровню английского.\n\n"
+        "Например, спросите «Какие прилагательные характерны для Дориана Грея?» "
+        "или «Покажи примеры слова blood в Дракуле».\n\n"
+        "Результаты зависят от доступных изданий и разметки. "
+        "Оценка сложности и пояснения модели могут быть неточными."
     )

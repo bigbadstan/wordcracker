@@ -10,9 +10,11 @@ from __future__ import annotations
 import re
 
 from scripts.v2.planner.entities import Entities
+from scripts.v2.planner.builders.book import _book_country_note, _ranked_books_step
 from scripts.v2.planner.builders._common import (
     PlanStep,
     QueryPlan,
+    _ambiguous_author_clarify,
     _need_author,
     _scope_from,
     _with_author_copyright_check,
@@ -162,6 +164,15 @@ _LEVEL_BANDS = {  # e.level (словесный, без CEFR-буквы) → б�
 }
 
 
+def learning_book_cefr(e: Entities) -> str | None:
+    """Exact requested band, including a level retained from a prior turn."""
+    if e.cefr:
+        return e.cefr
+    from scripts.v2.planner.entities import _LEVEL_RE
+    match = _LEVEL_RE.search((e.raw_misc or {}).get("raw_text") or "")
+    return match.group(1).upper() if match else None
+
+
 def _plan_learning_books(e: Entities) -> QueryPlan:
     """R-27 WP1 (B106) — «какие книги почитать, если у меня уровень B2»,
     «я учу английский, с чего начать?».
@@ -179,13 +190,14 @@ def _plan_learning_books(e: Entities) -> QueryPlan:
 
     Дефолт без уровня = минимальный порог вхождения (max Flesch).
     """
-    raw = (e.raw_misc or {}).get("raw_text", "") or ""
-    m = re.search(r"\b([abc][12])\b", raw, re.IGNORECASE)
-    cefr = m.group(1).upper() if m else None
+    cefr = learning_book_cefr(e)
     lang = e.lang_hint or "en"
 
-    steps = [PlanStep(tool="top_books_by_downloads",
-                      args={"top": _LEARNING_BOOKS_POOL, "lang": lang})]
+    ambiguous = _ambiguous_author_clarify(e)
+    if ambiguous is not None:
+        return ambiguous
+    # Only one pool can inject pg_id@rank into the dependent steps.
+    steps = [_ranked_books_step(e, _LEARNING_BOOKS_POOL, per_author=False)]
     for rank in range(_LEARNING_BOOKS_POOL):
         steps.append(PlanStep(
             tool="book_readability", args={},
@@ -238,13 +250,14 @@ def _plan_learning_books(e: Entities) -> QueryPlan:
             "«отфильтровал все архаизмы», НЕ замалчивай ограничение."
         )
 
+    count = f"до {min(e.top_n, _LEARNING_BOOKS_POOL)}" if e.top_n else "5-7"
     notes = [
         "LEARNING_BOOKS: пользователь просит КНИГИ для изучения "
-        f"английского. Целевой {target}.\n"
+        f"языка ({lang}). Целевой {target}.\n"
         "Сведи результаты book_readability в ОДНУ таблицу (title, "
         "author, cefr_heuristic, flesch_reading_ease, downloads), "
         "отсортируй от простых к сложным (flesch_reading_ease по "
-        "убыванию) и порекомендуй 5-7 книг под целевой уровень — по "
+        f"убыванию) и порекомендуй {count} книг под целевой уровень — по "
         "одной строке обоснования (уровень + длина/популярность). Если "
         "в целевом банде книг мало — честно скажи это и покажи "
         "ближайшие по уровню.\n"
@@ -260,17 +273,20 @@ def _plan_learning_books(e: Entities) -> QueryPlan:
         "из его data.\n"
         "ЧЕСТНОСТЬ метода (упомяни обязательно): уровень — эвристика "
         "Flesch reading ease по сэмплу текста, НЕ экзаменационная "
-        "CEFR-калибровка; кандидаты — топ-10 самых скачиваемых книг "
-        "корпуса, а не все 47К. НЕ рекомендуй книги, которых нет в "
-        "результатах тулов.",
+        "CEFR-калибровка. Проверено не более десяти популярных книг в выбранной "
+        "группе. Не приписывай уровень книге без результата book_readability. "
+        "Не выдавай соседние уровни за точное совпадение. Если нет оценок "
+        "или нет подходящих книг, явно скажи об этом.",
     ]
+    if e.country:
+        notes.append(_book_country_note(e))
     if archaic_note:
         notes.append(archaic_note)
     return QueryPlan(
         intent="learning_books", entities=e,
         steps=steps,
         expected_cost="heavy",
-        explain=(f"learning_books: top_books_by_downloads(top="
+        explain=(f"learning_books: {steps[0].tool}(top="
                  f"{_LEARNING_BOOKS_POOL}, lang={lang}) → book_readability "
                  f"× {_LEARNING_BOOKS_POOL} (pg_id@rank) → CEFR-фильтр на "
                  f"рендере ({cefr or e.level or 'min-порог'})"

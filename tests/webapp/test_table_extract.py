@@ -9,6 +9,11 @@ from scripts.v2.table_extract import _scalar, extract_tables
 
 
 class TestScalar:
+    def test_missing_measurement_is_null(self):
+        for value in (np.float32("nan"), float("nan"), float("inf"), -float("inf")):
+            assert _scalar(value) is None
+        assert json.loads(_scalar({"data": [float("nan")]})) == {"data": [None]}
+
     def test_numpy_int_stays_int(self):
         v = _scalar(np.int64(42))
         assert v == 42 and type(v) is int
@@ -78,6 +83,17 @@ class TestExtract:
             {"title": "Emma", "pg_id": "PG158", "downloads": 5}])
         meta = tables[0]["col_meta"]
         assert meta["title"] == {"kind": "book", "id_col": "pg_id"}
+
+    def test_ranked_title_uses_edition_id_only_for_book_rankings(self):
+        row = {"title": "Emma", "id": "PG158", "downloads": 5}
+        for tool in ("top_books_by_country", "top_books_by_downloads", "top_books_by_recency"):
+            table = extract_tables(tool, {"top": [row]})[0]
+            assert table["col_meta"]["title"] == {"kind": "book", "id_col": "id"}
+            assert table["rows"][0][table["columns"].index("id")] == "PG158"
+        assert "col_meta" not in extract_tables("other", [row])[0]
+        assert "col_meta" not in extract_tables("top_books_by_downloads", [dict(row, id="other")])[0]
+        both = extract_tables("top_books_by_downloads", [dict(row, pg_id="PG158")])[0]
+        assert both["col_meta"]["title"]["id_col"] == "pg_id"
 
     def test_col_meta_word(self):
         tables = extract_tables("learning_words", [{"word": "ardour", "freq": 3}])

@@ -22,7 +22,9 @@ export function ToolTrace() {
             <div key={`t${i}`} className="trace-event">
               <code>{String(t.kind)}</code>{" "}
               <span className="trace-detail">
-                {JSON.stringify(Object.fromEntries(Object.entries(t).filter(([k]) => k !== "kind"))).slice(0, 300)}
+                {JSON.stringify(Object.fromEntries(Object.entries(t).filter(([k]) =>
+                  ["label", "confidence", "steps", "total", "step_idx", "name", "status",
+                   "source", "issues_flagged", "numeric_audit_mismatches"].includes(k)))).slice(0, 300)}
               </span>
             </div>
           ))}
@@ -30,7 +32,7 @@ export function ToolTrace() {
             <div key={`c${i}`} className="trace-call">
               <code>{t.name}</code>
               <span className="trace-detail">{JSON.stringify(t.args).slice(0, 200)}</span>
-              <span className={t.ok === false ? "trace-fail" : "trace-ok"}>
+              <span className={t.ok === false ? "trace-fail" : t.ok ? "trace-ok" : undefined}>
                 {t.elapsed != null ? `${t.elapsed}s` : "…"}
                 {t.ok === false ? " ✗" : ""}
               </span>

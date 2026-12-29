@@ -19,6 +19,11 @@ import re
 from dataclasses import dataclass
 from typing import Pattern
 
+from scripts.v2.patterns.registry import (
+    BOOK_ORIGIN_RE, BOOK_POPULARITY_RE, BOOK_SIGNATURE_POS_RE, READING_LEVEL_RE, WORD_TREND_RE,
+    WORD_NEIGHBOURS_RE, WORD_SENTENCE_RE, conflicting_book_languages,
+)
+
 
 INTENTS = frozenset({
     "introduction",
@@ -176,6 +181,12 @@ PRIORITY = {
     "introduction": 50,
     "clarify": 0,
 }
+
+
+_FREQUENT_WORDS = _re(
+    r"\b(?:част(?:отн)?(?:ые|ое|ых|ого|ым|ыми)\s+слов\w*|"
+    r"(?:frequent|most\s+common)\s+words?)\b"
+)
 
 
 RULES: list[tuple[Pattern[str], str, float]] = [
@@ -728,6 +739,8 @@ RULES: list[tuple[Pattern[str], str, float]] = [
 
     # ===== author_metadata =====
     (_re(r"когда\s+(родил\w*|умер\w*|жил\w*)"), "author_metadata", 0.9),
+    (_re(r"\b(?:год|дата)\s+(?:рождения|смерти)\b|\bwhen\s+was\s+.{1,64}?\s+born\b"),
+     "author_metadata", 0.9),
     (_re(r"year of (birth|death)"), "author_metadata", 0.9),
     (_re(r"сколько у\s+.{1,40}\s*книг"), "author_metadata", 0.85),
     # Round 3 R20: «сколько у Толстого книг» правильно, но v2.x routed в
@@ -835,6 +848,7 @@ RULES: list[tuple[Pattern[str], str, float]] = [
          r"\?|$)"), "book_lookup", 0.78),
 
     # ===== top_authors_books =====
+    (BOOK_POPULARITY_RE, "top_authors_books", 0.93),
     # NB (2026-06-11): this label covers BOTH «топ авторов» and plural
     # «самые популярные книги / топ книг» (plural must not leak into the
     # singular book_extremum, see W-11 note above). The books-vs-authors
@@ -955,9 +969,8 @@ RULES: list[tuple[Pattern[str], str, float]] = [
     # «самое частотное слово X», «топ слов автора Y», «most frequent words
     # of Z» — user wants the raw zipf head, not the affinity head. Plan
     # routes to top_ngrams_by_author(n=1) which returns unigram counts.
-    (_re(r"сам[оы]е\s+част[оы]тн\w+\s+слов"), "author_top_words", 0.95),
+    (_FREQUENT_WORDS, "author_top_words", 0.95),
     (_re(r"топ\s+\d*\s*(част[оы]тн|самых?\s+част)\s+слов"), "author_top_words", 0.9),
-    (_re(r"most\s+frequent\s+words?"), "author_top_words", 0.9),
     # Stan round 2 Q18: «топ-15 биграмм Достоевского» / «топ-15 биграмм у
     # Конан Дойла» — пример из README + clickable chips, должен работать.
     # Биграммы routes through author_top_words → top_ngrams_by_author(n=2)
@@ -1051,6 +1064,7 @@ RULES: list[tuple[Pattern[str], str, float]] = [
          r"(прилаг\w*|глагол\w*|сущ\w*|слов\w*|word)"), "author_vocab", 0.8),
 
     # ===== book_vocab =====
+    (BOOK_SIGNATURE_POS_RE, "book_vocab", 0.92),
     (_re(r"в\s+книге\s+«[^»]+».{0,30}(чаще|часто|использу\w*|необычн\w*|характерн\w*)"),
      "book_vocab", 0.9),
     (_re(r"в\s+книге\s+.{1,40}\bиспользуются\s+намного\s+чаще"), "book_vocab", 0.9),
@@ -1152,6 +1166,7 @@ RULES: list[tuple[Pattern[str], str, float]] = [
     (_re(r"archaic|old[- ]fashioned|outdated\s+words"), "book_archaic", 0.92),
 
     # ===== book_recommendation =====
+    (BOOK_ORIGIN_RE, "book_recommendation", 0.92),
     (_re(r"подойд[уё]т\w*|recommend|посоветуй|что\s+почитать|what\s+to\s+read"),
      "book_recommendation", 0.55),
     (_re(r"(подойд[уё]т|recommend|посоветуй|что\s+почитать)\b"
@@ -1238,6 +1253,7 @@ RULES: list[tuple[Pattern[str], str, float]] = [
     (_re(r"в\s+мрачн\w+\s+или\s+тревожн\w+\s+контекст"), "word_emotion", 0.95),
 
     # ===== word_timeline =====
+    (WORD_TREND_RE, "word_timeline", 0.94),
     (_re(r"вышл\w+\s+из\s+употреблени\w*|"
          r"вышедш\w+\s+из\s+употреблени\w*|"
          r"исчезл\w*|исчезают|исчезающ\w*|"
@@ -1294,6 +1310,7 @@ RULES: list[tuple[Pattern[str], str, float]] = [
      "word_timeline", 0.93),
 
     # ===== word_collocates =====
+    (WORD_NEIGHBOURS_RE, "word_collocates", 0.95),
     (_re(r"соседств\w*|collocates?|collocations?"), "word_collocates", 0.9),
     (_re(r"слова\s+рядом\s+со?\s+слов"), "word_collocates", 0.9),
     (_re(r"чаще\s+всего\s+соседствуют\s+со\s+словом"), "word_collocates", 0.95),
@@ -1406,6 +1423,7 @@ RULES: list[tuple[Pattern[str], str, float]] = [
     (_re(r"\bслов\w*\b.{0,50}\bс\s+перевод\w*"), "learning", 0.92),
 
     # ===== learning_books (R-27 WP1 / B106) =====
+    (READING_LEVEL_RE, "learning_books", 0.95),
     # Прод /feedback 01.06 + 10.06 (уже на 2.6.47): «какие книги
     # почитать, если у меня уровень B2» падало в learning 0.7 (голое
     # `(b1|b2|c1|c2)` правило) → _plan_learning unscoped clarify →
@@ -1683,6 +1701,13 @@ def classify(text: str) -> IntentMatch:
     # for proper-noun discrimination («тональность Frankenstein» book
     # vs «тональность голоса» general noun).
     s = text.strip()
+    # An explicit example supplies its own scope. Neither a generic
+    # "what does X mean" rule nor any words in the sentence may reroute it.
+    if WORD_SENTENCE_RE.fullmatch(s):
+        return IntentMatch("word_contexts", 0.98, WORD_SENTENCE_RE.pattern)
+    if conflicting_book_languages(s):
+        # A known conflict needs the user's choice, not inference by the model.
+        return IntentMatch("clarify", 1.0, "exclusive-book-languages")
     best: IntentMatch | None = None
     best_pri: int | None = None
     for pat, intent, conf in _SORTED_RULES:
@@ -1696,6 +1721,11 @@ def classify(text: str) -> IntentMatch:
             if best is None or conf > best.confidence:
                 best = IntentMatch(intent, conf, pat.pattern)
                 best_pri = rule_pri
+    # The generic "words in «title»" affinity rule has higher priority.
+    # An explicit frequency modifier must keep the same raw-count route
+    # with or without quotes. Its builder prefers the book if present.
+    if best and best.label == "book_vocab" and _FREQUENT_WORDS.search(s):
+        return IntentMatch("author_top_words", 0.95, _FREQUENT_WORDS.pattern)
     return best or IntentMatch("clarify", 0.0)
 
 

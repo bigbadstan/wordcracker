@@ -15,19 +15,20 @@ Key rules (plan.md §3, CLAUDE.md «Web app»):
 """
 from __future__ import annotations
 
-import json
 import logging
 import os
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import anyio
 import requests as _requests
 from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 # fastapi>=0.135 ships fastapi.sse; older pins fall back to sse-starlette.
 # Which one won is recorded in decisions.md D17 and surfaced on
@@ -38,23 +39,25 @@ try:
     from fastapi.sse import EventSourceResponse, format_sse_event  # type: ignore
     SSE_IMPL = "fastapi.sse"
 
-    def _sse_response(frames):
+    def _sse_response(frames, cancel):
         """frames: iterable of (event_name, json_payload_str)."""
         def gen():
             for event, payload in frames:
                 yield format_sse_event(event=event, data_str=payload)
-        return EventSourceResponse(gen())
+        return _QueryResponse(gen(), cancel)
 except ImportError:  # pragma: no cover - depends on installed fastapi
     from sse_starlette.sse import EventSourceResponse, ServerSentEvent
     SSE_IMPL = "sse-starlette"
 
-    def _sse_response(frames):
+    def _sse_response(frames, cancel):
         def gen():
             for event, payload in frames:
                 yield ServerSentEvent(event=event, data=payload)
-        return EventSourceResponse(gen())
+        return _QueryResponse(gen(), cancel)
 
 from scripts.api_loop import stream_answer
+from scripts.chat_input import MAX_QUESTION_CHARS, clean_history, clean_text
+from scripts.json_output import public_json
 from scripts.v2.__version__ import ANALYTICS_VERSION
 from api.export import safe_filename, tables_to_xlsx
 
@@ -92,6 +95,13 @@ async def _lifespan(_app: FastAPI):
 app = FastAPI(title="wordcracker-api", version=ANALYTICS_VERSION,
               lifespan=_lifespan)
 
+
+@app.exception_handler(RequestValidationError)
+async def invalid_input(_request, _error):
+    # Default error responses echo rejected input, including lone surrogate
+    # codepoints that cannot even be encoded into a UTF-8 JSON response.
+    return JSONResponse(status_code=422, content={"detail": "Проверьте формат и размер запроса."})
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ORIGINS,
@@ -124,22 +134,56 @@ def ready():
 
 # ---------- query (SSE) ----------
 
+class _QueryResponse(EventSourceResponse):
+    def __init__(self, content, cancel):
+        super().__init__(content, headers={"X-Accel-Buffering": "no", "Cache-Control": "no-store"})
+        self.cancel = cancel
+
+    async def __call__(self, scope, receive, send):
+        # The POST body is fully read. Watch for disconnect independently of
+        # next() in the worker thread, which can block until the model replies.
+        # ASGI 2.4+ streaming responses may never call receive themselves.
+        async with anyio.create_task_group() as tasks:
+            async def watch():
+                while (await receive())["type"] != "http.disconnect":
+                    pass
+                self.cancel.set()
+                tasks.cancel_scope.cancel()
+
+            tasks.start_soon(watch)
+            try:
+                # Only the watcher reads the socket. Cancellation stops any
+                # framework listener along with the streaming task.
+                await super().__call__(scope, anyio.sleep_forever, send)
+            finally:
+                self.cancel.set()
+                tasks.cancel_scope.cancel()
+
+
 class QueryBody(BaseModel):
-    question: str = Field(min_length=1, max_length=4000)
+    question: str = Field(min_length=1, max_length=MAX_QUESTION_CHARS)
     data_only: bool = False
-    # Accepted but ignored until S9 (#4) — documented in webapp.md.
     history: list[dict] | None = None
+
+    @field_validator("question")
+    @classmethod
+    def check_question(cls, text):
+        question = clean_text(text)
+        if not question:
+            raise ValueError("empty question")
+        return question
 
 
 @app.post("/api/query")
 def query(body: QueryBody):
+    cancel = threading.Event()
+
     def frames():
-        for ev in stream_answer(body.question, data_only=body.data_only):
-            # default=str — last-resort safety net only; table cells are
-            # already native scalars (N1, table_extract._scalar).
-            yield ev["event"], json.dumps(ev["data"], ensure_ascii=False,
-                                          default=str)
-    return _sse_response(frames())
+        for ev in stream_answer(body.question, data_only=body.data_only,
+                                cancel_event=cancel,
+                                history=clean_history(body.history)):
+            yield ev["event"], public_json(ev["data"])
+    return _sse_response(frames(), cancel)
 
 
 # ---------- xlsx export ----------

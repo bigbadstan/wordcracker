@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import sqlite3
 import threading
 from pathlib import Path
@@ -159,6 +160,41 @@ def _close_for_test() -> None:
             _conn = None
 
 
+def _topic_rows(conn, query, k, n_tokens):
+    """Score the full query, then excerpt one distinctive term per hit.
+
+    FTS5 snippet() tests candidate windows around every occurrence. In
+    book-sized documents a topic containing common words can spend minutes
+    on snippets alone. Keep full BM25 semantics, including all the common
+    words, but read text only for the top rows, one book at a time.
+    """
+    ranking = conn.execute(
+        "SELECT rowid, bm25(documents_fts) AS score FROM documents_fts "
+        "WHERE documents_fts MATCH ? ORDER BY score, rowid LIMIT ?", (query, k)
+    ).fetchall()
+    anchor = max(query.split(), key=len)
+    find = re.compile(r"(?<!\w)" + re.escape(anchor) + r"(?!\w)", re.I).search
+    rows = []
+    for row in ranking:
+        pid, text = conn.execute("SELECT id, text FROM documents WHERE rowid=?",
+                                 (row["rowid"],)).fetchone()
+        hit = find(text)
+        if hit:
+            margin = max(0, (n_tokens * 5 - len(anchor)) // 2)
+            lo, hi = max(0, hit.start() - margin), min(len(text), hit.end() + margin)
+            excerpt = (("..." if lo else "") + text[lo:hit.start()] +
+                       "[" + hit[0] + "]" + text[hit.end():hi] +
+                       ("..." if hi < len(text) else ""))
+        else:
+            # unicode61 may fold accents which Python's re.I preserves.
+            excerpt = conn.execute(
+                "SELECT snippet(documents_fts, 0, '[', ']', '...', ?) FROM documents_fts "
+                "WHERE rowid=? AND documents_fts MATCH ?",
+                (n_tokens, row["rowid"], anchor)).fetchone()[0]
+        rows.append({"id": pid, "score": row["score"], "snippet": excerpt})
+    return rows
+
+
 @tool(
     name="lexical_search",
     category="search",
@@ -183,7 +219,7 @@ def _close_for_test() -> None:
     # Sprint 21+ Stan B100: matches now include title/author via v1
     # metadata lookup. Old cached results without those fields stop
     # being served.
-    wrapper_version="v2-titles",
+    wrapper_version="v3-topic-snippets",
 )
 def lexical_search(query: str, k: int = 10,
                    snippet_chars: int = 200) -> ToolResult:
@@ -219,7 +255,14 @@ def lexical_search(query: str, k: int = 10,
     # 5 chars/token and clamp to FTS5's [1, 64] range.
     n_tokens = max(1, min(64, snippet_chars // 5))
     try:
-        rows = conn.execute(sql, (n_tokens, query, k)).fetchall()
+        # Leave phrases, explicit boolean operators, prefixes and NEAR
+        # expressions to SQLite's full query-aware highlighter.
+        parts = query.split()
+        if (len(parts) > 1 and all(p.isalpha() for p in parts)
+                and not {"AND", "OR", "NOT", "NEAR"}.intersection(parts)):
+            rows = _topic_rows(conn, query, k, n_tokens)
+        else:
+            rows = conn.execute(sql, (n_tokens, query, k)).fetchall()
     except sqlite3.OperationalError as e:
         # malformed FTS5 query syntax → invalid_args
         return ToolResult.fail(
