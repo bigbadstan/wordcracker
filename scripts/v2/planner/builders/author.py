@@ -361,16 +361,27 @@ def _plan_author_compare(e: Entities) -> QueryPlan:
     )
 
 
+def _burrows_selector(selector: str) -> str:
+    """Literal initials and parenthetical expansions in v6 canonical names."""
+    import re
+
+    m = re.fullmatch(r"\^([\w ’'-]+, [\w .’'-]+(?: \([\w .’'-]+\))?)(\$?)", selector)
+    if not m or not ("(" in selector or "." in selector):
+        return selector
+    return "^" + re.escape(m[1]) + m[2]
+
+
 def _plan_author_closest(e: Entities) -> QueryPlan:
     if not e.author_regex:
         return _need_author(e)
+    selector = _burrows_selector(e.author_regex)
     return QueryPlan(
         intent="author_closest", entities=e,
         steps=[PlanStep(tool="author_influences",
-                        args={"author_regex": e.author_regex,
+                        args={"author_regex": selector,
                               "top": e.top_n or 10})],
         expected_cost="medium",
-        explain=f"author_influences({e.author_regex}) — closest neighbours by Burrows Delta",
+        explain=f"author_influences({selector}) — closest neighbours by Burrows Delta",
     )
 
 
@@ -444,13 +455,14 @@ def _plan_author_attribution(e: Entities) -> QueryPlan:
 def _plan_author_influences(e: Entities) -> QueryPlan:
     if not e.author_regex:
         return _need_author(e)
+    selector = _burrows_selector(e.author_regex)
     return QueryPlan(
         intent="author_influences", entities=e,
         steps=[PlanStep(tool="author_influences",
-                        args={"author_regex": e.author_regex,
+                        args={"author_regex": selector,
                               "top": e.top_n or 10})],
         expected_cost="medium",
-        explain=f"author_influences({e.author_regex})",
+        explain=f"author_influences({selector})",
     )
 
 

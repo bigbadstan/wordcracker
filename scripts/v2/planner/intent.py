@@ -21,7 +21,7 @@ from typing import Pattern
 
 from scripts.v2.patterns.registry import (
     BOOK_ORIGIN_RE, BOOK_POPULARITY_RE, BOOK_SIGNATURE_POS_RE, READING_LEVEL_RE, WORD_TREND_RE,
-    WORD_SENTENCE_RE, conflicting_book_languages,
+    WORD_NEIGHBOURS_RE, WORD_SENTENCE_RE, conflicting_book_languages,
 )
 
 
@@ -1310,6 +1310,7 @@ RULES: list[tuple[Pattern[str], str, float]] = [
      "word_timeline", 0.93),
 
     # ===== word_collocates =====
+    (WORD_NEIGHBOURS_RE, "word_collocates", 0.95),
     (_re(r"соседств\w*|collocates?|collocations?"), "word_collocates", 0.9),
     (_re(r"слова\s+рядом\s+со?\s+слов"), "word_collocates", 0.9),
     (_re(r"чаще\s+всего\s+соседствуют\s+со\s+словом"), "word_collocates", 0.95),

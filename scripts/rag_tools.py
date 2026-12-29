@@ -34,9 +34,11 @@ import pandas as pd
 try:
     from scripts.v2.llm_response import final_text, response_body
     from scripts.v2.token_budget import get_model_ctx
+    from scripts.v2.word_annotations import _atomic_word_json
 except ImportError:  # pragma: no cover — bare-name fallback
     from v2.llm_response import final_text, response_body
     from v2.token_budget import get_model_ctx
+    from v2.word_annotations import _atomic_word_json
 
 # Keyness statistics — single source of truth (scripts/keyness.py). Same
 # dual-import dance as above (loaded as `scripts.rag_tools` or bare).
@@ -165,6 +167,8 @@ def _slug(author_regex: str) -> str:
     # for the same selector. A surname alone can pool several authors.
     try:
         meta = json.loads((DERIVED_DIR / f"{slug}_affinity_meta.json").read_text(encoding="utf8"))
+    except TimeoutError:
+        raise
     except (OSError, ValueError):
         meta = None
     if isinstance(meta, dict) and meta.get("author_pattern") == author_regex and meta.get("lang") == "en":
@@ -641,6 +645,8 @@ def _spacy_pos_tags(words: list[str]) -> dict:
     try:
         import spacy
         nlp = spacy.load("en_core_web_sm", disable=["ner", "parser", "lemmatizer"])
+    except TimeoutError:
+        raise
     except Exception:
         return {w: "" for w in words}
     out = {}
@@ -996,17 +1002,23 @@ def _author_propn_set(author_regex: str, slug: str) -> set[str]:
         try:
             with open(cache_path, encoding="utf-8") as fh:
                 return set(json.load(fh))
+        except TimeoutError:
+            raise
         except Exception as e:
             _log(f"author_propn cache read failed for {slug}: {e}")
 
     try:
         from learning_tools import _book_propn_set
+    except TimeoutError:
+        raise
     except Exception as e:
         _log(f"_book_propn_set import failed: {e}")
         return set()
 
     try:
         sel = _select_books(author_regex)
+    except TimeoutError:
+        raise
     except Exception as e:
         _log(f"_author_propn_set book select failed for {slug}: {e}")
         return set()
@@ -1015,13 +1027,17 @@ def _author_propn_set(author_regex: str, slug: str) -> set[str]:
     for pg in sel["id"]:
         try:
             propn |= _book_propn_set(pg)
+        except TimeoutError:
+            # The dispatch deadline is a one-shot alarm. Continuing here
+            # would run unbounded and cache an incomplete author union.
+            raise
         except Exception as e:
             _log(f"_book_propn_set({pg}) skipped in author union: {e}")
 
     try:
-        AUTHOR_PROPN_DIR.mkdir(parents=True, exist_ok=True)
-        with open(cache_path, "w", encoding="utf-8") as fh:
-            json.dump(sorted(propn), fh, ensure_ascii=False)
+        _atomic_word_json(cache_path, sorted(propn))
+    except TimeoutError:
+        raise
     except Exception as e:
         _log(f"author_propn cache write failed for {slug}: {e}")
     return propn
@@ -1086,6 +1102,8 @@ def affinity_by_author(author_regex: str, top: int = 50, min_author_count: int =
         try:
             cols = pd.read_csv(p, nrows=0).columns
             return {"g2", "log_ratio"}.issubset(cols)
+        except TimeoutError:
+            raise
         except Exception:
             return False
 
@@ -1117,7 +1135,13 @@ def affinity_by_author(author_regex: str, top: int = 50, min_author_count: int =
 
         use_clean = clean_current
         source_path = clean_path if use_clean else csv_path
-        df = pd.read_csv(source_path)
+        # "null" and "NA" can be literal tokens. Parse only the word column
+        # as raw text so pandas never turns these into float NaN before spaCy.
+        df = pd.read_csv(source_path, converters={"word": str})
+        blank = df["word"].str.strip().eq("")
+        if blank.any():
+            _log(f"affinity_by_author skipped {int(blank.sum())} blank CSV tokens")
+            df = df[~blank]
         df = df[df["author_count"] >= min_author_count]
         # When narrowing by POS, OOV proper nouns get systematically mis-tagged
         # by spaCy as ADJ/NOUN (czarevitch, mahaffy, tuppy from Wilde). Force
@@ -1208,6 +1232,8 @@ def affinity_by_author(author_regex: str, top: int = 50, min_author_count: int =
                 if author_ner_dropped:
                     _log(f"affinity_by_author dropped {author_ner_dropped} "
                          f"propn via author-NER union")
+        except TimeoutError:
+            raise
         except Exception as e:
             _log(f"author-NER filter skipped: {e}")
 
@@ -1229,6 +1255,8 @@ def affinity_by_author(author_regex: str, top: int = 50, min_author_count: int =
                 if pre != len(sorted_df):
                     _log(f"affinity_by_author dropped {pre-len(sorted_df)} extra "
                          f"propn via word_dict cache")
+        except TimeoutError:
+            raise
         except Exception as e:
             _log(f"propn cache filter skipped: {e}")
 
@@ -1254,6 +1282,8 @@ def affinity_by_author(author_regex: str, top: int = 50, min_author_count: int =
                     )
                 propn_dropped = int((~keep_mask).sum())
                 df = candidate_pool[keep_mask]
+            except TimeoutError:
+                raise
             except Exception as e:
                 _log(f"spaCy POS filter failed: {e}")
                 if pos_filter:
@@ -1307,6 +1337,8 @@ def affinity_by_author(author_regex: str, top: int = 50, min_author_count: int =
         _log(f"affinity_by_author done in {time.perf_counter()-t0:.2f}s "
              f"(cached={cached}, clean={use_clean}, sort_by={sort_by})")
         return out
+    except TimeoutError:
+        raise
     except Exception as e:
         return {"error": "affinity_by_author failed", "details": str(e)}
 
@@ -1416,6 +1448,8 @@ def compare_authors(author1_regex: str, author2_regex: str, top: int = 20,
         }
         _log(f"compare_authors done in {time.perf_counter()-t0:.2f}s, cosine={cosine}")
         return out
+    except TimeoutError:
+        raise
     except Exception as e:
         return {"error": "compare_authors failed", "details": str(e)}
 

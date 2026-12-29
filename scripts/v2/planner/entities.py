@@ -18,7 +18,7 @@ from typing import Literal
 
 from scripts.v2.patterns.registry import (
     BOOK_COUNT_RE, BOOK_LANGUAGE_RE, BOOK_ORIGIN_RE, EXPLICIT_TEXT_LANGUAGE_RE, LANGUAGE_ONLY_RE,
-    WORD_SENTENCE_RE,
+    WORD_NEIGHBOURS_RE, WORD_SENTENCE_RE,
 )
 
 
@@ -1198,6 +1198,11 @@ _WORD_STOPWORDS = {
 
 
 def _find_word(text: str) -> str | None:
+    # In «слова стоят рядом со sea» the generic word trigger captures
+    # the verb. The object of «рядом с» is the actual collocation target.
+    m = WORD_NEIGHBOURS_RE.search(text)
+    if m:
+        return m.group("word").lower()
     m = _WORD_QUOTED.search(text)
     if m:
         # Pick the first non-None capture group across all quote-pair alternatives.

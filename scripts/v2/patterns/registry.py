@@ -117,6 +117,11 @@ POS_CORRECTION_RE = re.compile(
     r"^\s*(?:а\s+)?(?:теперь\s+)?(?:прилагательные|существительные|глаголы|наречия)"
     r"\s*[.!?]*\s*$", re.I,
 )
+WORD_NEIGHBOURS_RE = re.compile(
+    r"\bслова\s+(?:(?:стоят|встречаются|идут|находятся|обычно|часто|чаще(?:\s+всего)?)\s+){0,3}"
+    r"рядом\s+со?\s+(?!словами\b)(?:словом\s+)?"
+    r"[\"'«“‘]?(?P<word>[a-zа-яё-]{2,30})\b", re.I,
+)
 WORD_SENTENCE_RE = re.compile(
     r"^\s*(?:что\s+значит|что\s+означает|значение\s+слова|what\s+does|meaning\s+of)\s+"
     r"(?:(?:слово|the\s+word)\s+)?[\"'«“]?(?P<word>[a-zа-яё-]{2,30})[\"'»”]?\s+"
@@ -223,6 +228,7 @@ PATTERNS: dict[str, CompiledPattern] = {
             ("reading_correction", READING_CORRECTION_RE),
             ("pos_correction", POS_CORRECTION_RE),
             ("word_sentence", WORD_SENTENCE_RE),
+            ("word_neighbours", WORD_NEIGHBOURS_RE),
             ("book_language", BOOK_LANGUAGE_RE),
             ("book_origin", BOOK_ORIGIN_RE),
             ("language_only", LANGUAGE_ONLY_RE),

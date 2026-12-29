@@ -110,6 +110,10 @@ READING_CASES = {
         ("А существительные?", "Теперь глаголы"),
         ("Какие существительные?", "Глаголы Уайльда"),
     ),
+    "word_neighbours": (
+        ("Какие слова стоят рядом со sea у Melville?", "Слова рядом со словом «fog»"),
+        ("Слова рядом со словами fear и terror", "Покажи примеры слова sea"),
+    ),
     "word_sentence": (
         ("Что значит bank в предложении The boat reached the bank?",
          "What does bank mean in the sentence I went to the bank?"),

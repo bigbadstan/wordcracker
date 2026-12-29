@@ -94,6 +94,8 @@ def _load_word_dict() -> dict:
     if WORD_DICT_PATH.exists():
         try:
             return json.loads(WORD_DICT_PATH.read_text(encoding="utf-8"))
+        except TimeoutError:
+            raise
         except Exception:
             return {}
     return {}
@@ -200,6 +202,8 @@ def _book_propn_set(pg_id: str) -> set[str]:
         try:
             with open(cache_path, encoding="utf-8") as fh:
                 return set(json.load(fh))
+        except TimeoutError:
+            raise
         except Exception as e:
             _log(f"propn cache read failed for {pg}: {e}")
 
@@ -216,6 +220,8 @@ def _book_propn_set(pg_id: str) -> set[str]:
         import spacy
         try:
             nlp = spacy.load("en_core_web_sm", disable=["lemmatizer", "tagger", "parser", "attribute_ruler"])
+        except TimeoutError:  # also an OSError; never treat the deadline as a missing model
+            raise
         except OSError:
             return set()
 
@@ -234,11 +240,14 @@ def _book_propn_set(pg_id: str) -> set[str]:
 
         _BOOK_PROPN_DIR.mkdir(parents=True, exist_ok=True)
         try:
-            with open(cache_path, "w", encoding="utf-8") as fh:
-                json.dump(sorted(propn), fh, ensure_ascii=False)
+            _atomic_word_json(cache_path, sorted(propn))
+        except TimeoutError:
+            raise
         except Exception as e:
             _log(f"propn cache write failed for {pg}: {e}")
         return propn
+    except TimeoutError:
+        raise
     except Exception as e:
         _log(f"_book_propn_set({pg}) failed: {e}")
         return set()

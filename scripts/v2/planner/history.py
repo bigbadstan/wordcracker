@@ -550,6 +550,21 @@ _FOLLOWUP_INTENT_RULES = [
 
 def scope_correction(text: str, history: list[dict] | None) -> tuple[str, Entities] | None:
     """Walk only consecutive user corrections. Stop at the first new topic."""
+    # A short, resolved title swap after book frequency is unambiguous.
+    # Preserve only the operation and filters. Never copy the old book ID.
+    swap = re.fullmatch(r"\s*(?:а|теперь)\s+в\s+(.+?)\s*[?!.]*\s*", text, re.I)
+    if history and swap:
+        current = extract(text)
+        if (current.book_id and current.book_title
+                and current.book_title.casefold() == swap[1].strip('«»“”"').casefold()):
+            from scripts.v2.planner.intent import classify
+            from scripts.v2.planner.builders._common import _ngram_n_from_text
+            previous = next((m.get("content") or "" for m in reversed(history)
+                             if m.get("role") == "user"), "")
+            if classify(previous).label == "author_top_words" and _ngram_n_from_text(previous) == 1:
+                prior = extract(previous)
+                if prior.book_id:
+                    return "author_top_words", prior
     pos = POS_CORRECTION_RE.search(text)
     if not history or not (pos or READING_CORRECTION_RE.search(text)):
         return None
@@ -771,6 +786,8 @@ def merge_with_history(current: Entities, history: list[dict] | None,
     correction = scope_correction(text, history)
     if correction:
         label, prior = correction
+        if label == "author_top_words":
+            return replace(current, pos_filter=prior.pos_filter, top_n=prior.top_n)
         if label == "book_vocab":
             return replace(current, book_id=prior.book_id, book_title=prior.book_title,
                            top_n=prior.top_n)

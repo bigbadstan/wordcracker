@@ -12,7 +12,7 @@ import threading
 from pathlib import Path
 
 
-def _atomic_word_json(path: Path, data: dict) -> None:
+def _atomic_word_json(path: Path, data: dict | list[str]) -> None:
     """Publish complete UTF-8 documents; don't damage the previous file on error."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = None

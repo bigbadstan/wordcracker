@@ -15,7 +15,7 @@
       "path": "v2/contracts/fixtures/scripts.learning_tools.affinity_by_book.json",
       "size_bytes": 9472,
       "status": "ok",
-      "v1_fingerprint": "1ea6ae12f984",
+      "v1_fingerprint": "b37ce3bb9bc7",
       "v1_qualname": "scripts.learning_tools.affinity_by_book"
     },
     {
@@ -23,7 +23,7 @@
       "path": "v2/contracts/fixtures/scripts.learning_tools.book_archaic_words.json",
       "size_bytes": 1215,
       "status": "ok",
-      "v1_fingerprint": "66f3061cafaa",
+      "v1_fingerprint": "f8af201d3195",
       "v1_qualname": "scripts.learning_tools.book_archaic_words"
     },
     {
@@ -31,7 +31,7 @@
       "path": "v2/contracts/fixtures/scripts.learning_tools.export_word_list.json",
       "size_bytes": 134,
       "status": "ok",
-      "v1_fingerprint": "e83660819b8f",
+      "v1_fingerprint": "4b990f4def48",
       "v1_qualname": "scripts.learning_tools.export_word_list"
     },
     {
@@ -39,7 +39,7 @@
       "path": "v2/contracts/fixtures/scripts.learning_tools.learning_words.json",
       "size_bytes": 19334,
       "status": "ok",
-      "v1_fingerprint": "aca8f06bbcea",
+      "v1_fingerprint": "b7d0bf154b5f",
       "v1_qualname": "scripts.learning_tools.learning_words"
     },
     {
@@ -47,7 +47,7 @@
       "path": "v2/contracts/fixtures/scripts.rag_tools.affinity_by_author.json",
       "size_bytes": 1290,
       "status": "ok",
-      "v1_fingerprint": "3cf951a24006",
+      "v1_fingerprint": "2a62e0265c5a",
       "v1_qualname": "scripts.rag_tools.affinity_by_author"
     },
     {
@@ -103,7 +103,7 @@
       "path": "v2/contracts/fixtures/scripts.rag_tools.compare_authors.json",
       "size_bytes": 9320,
       "status": "ok",
-      "v1_fingerprint": "1be5bb2b2511",
+      "v1_fingerprint": "70f5824926ff",
       "v1_qualname": "scripts.rag_tools.compare_authors"
     },
     {
@@ -135,7 +135,7 @@
       "path": "v2/contracts/fixtures/scripts.rag_tools.find_words_by_etymology.json",
       "size_bytes": 9406,
       "status": "ok",
-      "v1_fingerprint": "1129846d457d",
+      "v1_fingerprint": "5f6e3cc6f2e3",
       "v1_qualname": "scripts.rag_tools.find_words_by_etymology"
     },
     {
@@ -191,7 +191,7 @@
       "path": "v2/contracts/fixtures/scripts.rag_tools.top_ngrams_by_author.json",
       "size_bytes": 1361,
       "status": "ok",
-      "v1_fingerprint": "4234b41f5e69",
+      "v1_fingerprint": "ebcdfbc8285d",
       "v1_qualname": "scripts.rag_tools.top_ngrams_by_author"
     },
     {
@@ -199,7 +199,7 @@
       "path": "v2/contracts/fixtures/scripts.rag_tools.top_ngrams_by_book.json",
       "size_bytes": 1238,
       "status": "ok",
-      "v1_fingerprint": "9dfc3c99a660",
+      "v1_fingerprint": "3c97db0c76e9",
       "v1_qualname": "scripts.rag_tools.top_ngrams_by_book"
     },
     {

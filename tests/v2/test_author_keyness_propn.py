@@ -43,6 +43,23 @@ from scripts import rag_tools  # noqa: E402
 class BookPropnSetContract(unittest.TestCase):
     """R3 — contract against the REAL v1 `_book_propn_set`."""
 
+    def test_timeout_during_model_load_or_inference_is_not_an_empty_book(self):
+        with mock.patch.object(sys, "path", [str(_REPO / "scripts"), *sys.path]):
+            import learning_tools as lt
+        for during_load in (True, False):
+            spacy = mock.Mock()
+            fail = spacy.load if during_load else spacy.load.return_value
+            fail.side_effect = TimeoutError("expired")
+            with tempfile.TemporaryDirectory() as td:
+                raw = Path(td) / "book.txt"
+                raw.write_text("One chapter.", encoding="utf8")
+                with mock.patch.dict(sys.modules, {"spacy": spacy}), \
+                        mock.patch.object(lt, "_BOOK_PROPN_DIR", Path(td)), \
+                        mock.patch.object(lt, "Path", return_value=raw):
+                    with self.assertRaisesRegex(TimeoutError, "expired"):
+                        lt._book_propn_set("PG1")
+                    self.assertFalse(lt._propn_cache_path("PG1").exists())
+
     def test_returns_a_set_of_strings(self):
         # Bare-name import mirrors the in-function import in rag_tools; ensure
         # scripts/ is importable so we hit the REAL callee, not a stub.
@@ -160,6 +177,34 @@ class AffinityByAuthorNERShield(unittest.TestCase):
             sys.modules["learning_tools"] = self._saved_lt
         else:
             sys.modules.pop("learning_tools", None)
+
+    def test_csv_missing_markers_are_words_but_blank_tokens_never_reach_spacy(self):
+        with self._csv.open("a", encoding="utf8") as f:
+            for word in ("", "   ", "null", "NA"):
+                f.write(f"{word},200,4000,300,1.6,2.4\n")
+
+        def tag(words):
+            if not all(isinstance(w, str) and w.strip() for w in words):
+                raise TypeError("invalid spaCy input")
+            return {w: "PROPN" if w == "NA" else "NOUN" for w in words}
+
+        with mock.patch.object(rag_tools, "_spacy_pos_tags", side_effect=tag) as tagger:
+            for pos in (None, ["NOUN"]):
+                out = rag_tools.affinity_by_author("^Lovecraft, H. P.", pos_filter=pos,
+                                                    exclude_stopwords=False)
+                self.assertNotIn("error", out)
+                self.assertEqual([r["word"] for r in out["top"]], ["null", "horror", "soul"])
+                self.assertIn("NA", tagger.call_args.args[0])
+
+    def test_timeout_aborts_comparison_and_never_caches_partial_author(self):
+        sel = pd.DataFrame({"id": ["PG1", "PG2", "PG3"]})
+        ner = mock.Mock(side_effect=[{"first"}, TimeoutError("expired"), {"last"}])
+        with mock.patch.object(self._fake_lt, "_book_propn_set", ner), \
+                mock.patch.object(rag_tools, "_select_books", return_value=sel):
+            with self.assertRaisesRegex(TimeoutError, "expired"):
+                rag_tools.compare_authors("^Lovecraft,", "^Lovecraft, H. P.")
+            self.assertEqual(ner.call_count, 2)
+            self.assertFalse((Path(self._tmp) / "lovecraft.v1.json").exists())
 
     def test_explicit_pos_requires_functioning_tagger(self):
         for tags in ({"horror": "", "soul": ""}, RuntimeError("tagger unavailable")):

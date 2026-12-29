@@ -111,6 +111,8 @@ def test_correction_chain_stays_with_last_reading_request(first, query, level):
 
 
 @pytest.mark.parametrize("prior,q,tool,args", [
+    (("самые частотные слова в Dracula",), "а в Frankenstein?",
+     "top_ngrams_by_book", {"pg_id": "PG84", "n": 1}),
     ((READ, COUNTRY), "Теперь B2", "top_books_by_country", {"country": "GB", "lang": "en", "top": 10}),
     ((VOCAB,), "А существительные?", "affinity_by_book", {"pg_id": "PG174", "pos_filter": ["NOUN"]}),
 ])
@@ -278,3 +280,9 @@ def test_show_only_the_generated_meaning_for_the_supplied_sentence(sentence, mea
     assert f"«{meaning}»" in answer and "модель" in answer
     failed = ToolResult.fail("enrich_word", "timeout", "private")
     assert "подтвердить" in render_evidence(p, [failed])
+
+def test_named_book_pivot_is_limited_to_direct_frequency_followups():
+    prior = "самые частотные слова в Dracula"
+    assert history.scope_correction("а в Frankenstein?", _history(prior, "Кто ты?")) is None
+    assert history.scope_correction("а в Frankenstein какие глаголы?", _history(prior)) is None
+    assert history.scope_correction("а в Zzxx?", _history(prior)) is None
