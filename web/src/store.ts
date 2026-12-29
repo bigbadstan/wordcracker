@@ -121,6 +121,7 @@ export const useChat = create<ChatState>((set, get) => ({
     const request = new AbortController();
     controller = request;
     const { history, dataOnly } = get();
+    const wireHistory = globalThis.WCAccount?.requestHistory?.(question, history, research) ?? history;
     const timer = setTimeout(() => request.abort(), 180_000);
     let sawError = false;
     let overBudget = false;
@@ -140,7 +141,7 @@ export const useChat = create<ChatState>((set, get) => ({
     try {
       await streamSse(
         "/api/query",
-        { question, data_only: dataOnly, history, research },
+        { question, data_only: dataOnly, history: wireHistory, research },
         ({ event, data }) => {
           if (controller !== request) return;
           switch (event) {

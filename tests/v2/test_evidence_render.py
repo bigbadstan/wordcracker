@@ -264,7 +264,7 @@ def test_english_b1_reading_is_books_sorted_by_ease_and_joined_by_id():
 def test_reading_exclusion_is_disclosed_on_repeat(q):
     p = _plan(q)
     assert p.intent == "learning_books" and p.entities.exclude_archaic
-    assert p.steps[0].args == {"lang": "en", "top": 10}
+    assert p.steps[0].args == {"lang": "en", "top": 10, "for_reading": True}
     pool = _ranked(p, [{"id": "PG1", "title": "Book", "author": "Author", "downloads": 20}])
     score = _score("PG1", "B2", 58.0)
     answer = render_evidence(p, [pool, score])

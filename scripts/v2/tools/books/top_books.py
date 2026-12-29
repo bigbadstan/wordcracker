@@ -1,6 +1,7 @@
 """Book rankings and emotion profiles."""
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 
@@ -17,6 +18,35 @@ from scripts.v2.contracts.schemas import (
 )
 
 
+_TEXTS = Path("/workspace/raw_text")
+_INDEX = re.compile(r"^(?:an? |the )?(?:index (?:of|to)|catalogue of) (?:the )?project gutenberg\b", re.I)
+_EDITION = re.compile(r"(?i)(?:\s*[:;,—-]?\s*[\[(]?illustrated[\])]?)$")
+
+
+def _reading_candidates(rows, top):
+    """Within a bounded slice of the ranking, prefer distinct available texts.
+
+    A catalogue entry can be a missing file, a duplicate or a Gutenberg
+    index. None should consume a readability call or break a notebook edit.
+    Do not interpolate arbitrary metadata in a file name.
+    """
+    chosen, seen, ids = [], set(), set()
+    for row in rows:
+        pg, title = row.get("id"), row.get("title")
+        if (not isinstance(pg, str) or not re.fullmatch(r"PG[1-9][0-9]*", pg) or pg in ids
+                or not isinstance(title, str) or not title.strip() or _INDEX.search(title.strip())):
+            continue
+        key = (row.get("author"), _EDITION.sub("", title.strip()).casefold().removeprefix("the "))
+        if key in seen or not (_TEXTS / (pg.lower() + ".txt")).is_file():
+            continue
+        seen.add(key)
+        ids.add(pg)
+        chosen.append(row)
+        if len(chosen) >= top:
+            break
+    return chosen
+
+
 @tool(
     name="top_books_by_country",
     category="books",
@@ -28,13 +58,14 @@ from scripts.v2.contracts.schemas import (
             "top": {"type": "integer", "minimum": 1, "maximum": 100},
             "lang": {"type": "string", "description": "default en"},
             "author_regex": {"type": "string"},
+            "for_reading": {"type": "boolean"},
         },
         "required": ["country"],
     },
     requires=[], cost="cheap", cacheable=False,
 )
 def top_books_by_country(country: str, top: int = 20, lang: str = "en",
-                         author_regex: str | None = None) -> ToolResult:
+                         author_regex: str | None = None, for_reading: bool = False) -> ToolResult:
     """Filter *before* taking the pool. Never fall back to the global list.
 
     Use the existing corpus selector, whose geo index is refreshed by mtime.
@@ -63,13 +94,16 @@ def top_books_by_country(country: str, top: int = 20, lang: str = "en",
     books = books[books["id"].fillna("").str.fullmatch(r"PG[0-9]+")
                   & books["downloads"].between(0, 2**63 - 1)]
     books = books.sort_values(["downloads", "id"], ascending=[False, True]).drop_duplicates("id")
-    ranked = books.head(top)
+    ranked = books.head(top * 5 if for_reading else top)
     rows = [
         {"id": row.id, "title": row.title if pd.notna(row.title) else None,
          "author": row.author if pd.notna(row.author) else None,
          "downloads": int(row.downloads)}
         for row in ranked.itertuples(index=False)
     ]
+    if for_reading:
+        query.update(for_reading=True)
+        rows = _reading_candidates(rows, top)
     result = ToolResult.success(
         tool=name, query=query,
         data={"top_n": top, "lang": lang, "country": cc,
@@ -93,6 +127,7 @@ def top_books_by_country(country: str, top: int = 20, lang: str = "en",
             "top":          {"type": "integer", "description": "default 20"},
             "lang":         {"type": "string",  "description": "default 'en'"},
             "author_regex": {"type": "string"},
+            "for_reading": {"type": "boolean"},
         },
         "required": [],
     },
@@ -104,15 +139,21 @@ def top_books_by_country(country: str, top: int = 20, lang: str = "en",
 @v1_contract(v1_fn="scripts.rag_tools.top_books_by_downloads",
              schema=V1TopBooksByDownloads)
 def top_books_by_downloads(top: int = 20, lang: str = "en",
-                           author_regex: str | None = None) -> ToolResult:
+                           author_regex: str | None = None, for_reading: bool = False) -> ToolResult:
     from scripts.rag_tools import top_books_by_downloads as _v1
-    raw = finite_numbers(_v1(top=top, lang=lang, author_regex=author_regex))
+    if for_reading and (type(top) is not int or not 1 <= top <= 100):
+        return ToolResult.fail("top_books_by_downloads", "invalid_args", "Expected 1–100 books.")
+    raw = finite_numbers(_v1(top=top * 5 if for_reading else top, lang=lang, author_regex=author_regex))
     query = {"top": top, "lang": lang, "author_regex": author_regex}
     if isinstance(raw, dict) and raw.get("error"):
         return ToolResult.fail(tool="top_books_by_downloads",
                                err_type="not_found",
                                message=str(raw["error"]), query=query)
     rows = (raw.get("top") if isinstance(raw, dict) else None) or []
+    if for_reading:
+        query.update(for_reading=True)
+        rows = _reading_candidates(rows, top)
+        raw = dict(raw, top_n=top, top=rows)
     result = ToolResult.success(
         tool="top_books_by_downloads", data=raw,
         coverage=Coverage(books_matched=len(rows), books_total=-1),

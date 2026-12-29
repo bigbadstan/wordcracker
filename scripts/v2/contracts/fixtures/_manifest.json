@@ -59,11 +59,11 @@
       "v1_qualname": "scripts.rag_tools.author_attribution"
     },
     {
-      "elapsed_s": 0.001,
+      "elapsed_s": 0.018,
       "path": "v2/contracts/fixtures/scripts.rag_tools.author_influences.json",
       "size_bytes": 1127,
       "status": "ok",
-      "v1_fingerprint": "a673b322c5e4",
+      "v1_fingerprint": "0e9475ca9e48",
       "v1_qualname": "scripts.rag_tools.author_influences"
     },
     {
@@ -171,11 +171,11 @@
       "v1_qualname": "scripts.rag_tools.top_authors_by_country"
     },
     {
-      "elapsed_s": 0.105,
+      "elapsed_s": 0.358,
       "path": "v2/contracts/fixtures/scripts.rag_tools.top_books_by_downloads.json",
       "size_bytes": 886,
       "status": "ok",
-      "v1_fingerprint": "6308279f90ca",
+      "v1_fingerprint": "cfc16d7ef636",
       "v1_qualname": "scripts.rag_tools.top_books_by_downloads"
     },
     {

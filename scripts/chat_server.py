@@ -355,7 +355,8 @@ const HIST_MAX_BYTES = 200 * 1024;
 const HIST_MAX_TURNS = 50;
 const REQUEST_LIMIT = 64 * 1024;
 function chatPayload(question, history, research) {
-  const turns = history.slice(-HIST_MAX_TURNS).map(({role, content}) => ({role, content}));
+  const wireHistory = WCAccount.requestHistory?.(question, history, research) ?? history;
+  const turns = wireHistory.slice(-HIST_MAX_TURNS).map(({role, content}) => ({role, content}));
   let body = JSON.stringify({question, history: turns, research});
   // clean_history uses JSON separators with spaces (+4 per turn).
   while (turns.length && (composerByteSize(body) > REQUEST_LIMIT ||

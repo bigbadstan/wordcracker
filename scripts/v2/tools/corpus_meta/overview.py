@@ -20,6 +20,7 @@ import subprocess
 import time
 from pathlib import Path
 
+from scripts.v2.budget import check_deadline
 from scripts.v2.tool_registry import tool
 from scripts.v2._types import Coverage, ToolResult, ToolWarning
 
@@ -36,6 +37,24 @@ _TQDM_RE = re.compile(
 )
 
 
+def _raw_book_counts() -> dict[str, int]:
+    """Count the same pg*.txt and u*.txt files as the indexer, in one pass."""
+    pg = uploads = 0
+    with os.scandir(RAW_DIR) as files:
+        for i, entry in enumerate(files):
+            if i % 1024 == 0:
+                check_deadline()
+            name = entry.name
+            if not name.endswith(".txt") or not name.startswith(("pg", "u")) or not entry.is_file():
+                continue
+            if name.startswith("pg"):
+                pg += 1
+            else:
+                uploads += 1
+    return {"raw_books_available": pg + uploads, "raw_books_pg": pg,
+            "raw_books_user_uploads": uploads}
+
+
 @tool(
     name="corpus_overview",
     category="corpus_meta",
@@ -44,30 +63,36 @@ _TQDM_RE = re.compile(
         "сводка SPGC baseline и текущий прогресс индексации. "
         "Используй для «сколько книг в базе», «что у тебя за корпус», «прогресс индексации»."
     ),
-    input_schema={"type": "object", "properties": {}, "required": []},
+    input_schema={"type": "object", "properties": {
+        "count_only": {"type": "boolean", "description": "Только число доступных книг."},
+    }, "required": []},
     requires=[],
     cost="cheap",
     cacheable=False,  # this tool is intentionally live — caching defeats the point
 )
-def corpus_overview() -> ToolResult:
+def corpus_overview(count_only: bool = False) -> ToolResult:
+    if type(count_only) is not bool:
+        return ToolResult.fail("corpus_overview", "invalid_args", "Expected a boolean count_only")
     warnings: list[ToolWarning] = []
     data: dict = {}
+    try:
+        data.update(_raw_book_counts())
+    except TimeoutError:
+        raise
+    except OSError as exc:
+        code = "raw_dir_missing" if isinstance(exc, FileNotFoundError) else "raw_dir_unreadable"
+        warnings.append(ToolWarning(code, "Raw book directory unavailable"))
 
-    # raw_text
-    pg_count = user_count = None
-    if RAW_DIR.exists():
-        try:
-            pg_count = sum(1 for _ in RAW_DIR.glob("pg*.txt"))
-            user_count = sum(1 for _ in RAW_DIR.glob("u*.txt"))
-            data["raw_books_available"] = pg_count + user_count
-            data["raw_books_pg"] = pg_count
-            data["raw_books_user_uploads"] = user_count
-        except OSError as e:
-            warnings.append(ToolWarning("raw_dir_unreadable", str(e)))
-    else:
-        warnings.append(ToolWarning(
-            "raw_dir_missing", f"{RAW_DIR} not found (running outside container?)"
-        ))
+    # A raw book total does not depend on the mirror, vector index, logs
+    # or historical SPGC metadata. A failed scan is not an empty corpus.
+    if count_only:
+        query = {"count_only": True}
+        if warnings:
+            return ToolResult.fail("corpus_overview", "not_found", "Raw book directory unavailable",
+                                   query=query, retryable=True)
+        total = data["raw_books_available"]
+        return ToolResult.success("corpus_overview", data, query=query,
+                                  coverage=Coverage(books_matched=total, books_total=total))
 
     # rsync mirror dump
     if RSYNC_DIR.exists():
@@ -104,7 +129,7 @@ def corpus_overview() -> ToolResult:
 
     # gap approx (chunks / 125 ≈ books indexed)
     chunks = data.get("chromadb_chunks")
-    if isinstance(chunks, int) and isinstance(data.get("raw_books_available"), int):
+    if isinstance(chunks, int) and data.get("raw_books_available"):
         approx_indexed = max(1, chunks // 125)
         data["index_gap_approx"] = max(0, data["raw_books_available"] - approx_indexed)
         # Explicit summary fields the LLM can quote directly without doing

@@ -198,6 +198,7 @@ def _plan_learning_books(e: Entities) -> QueryPlan:
         return ambiguous
     # Only one pool can inject pg_id@rank into the dependent steps.
     steps = [_ranked_books_step(e, _LEARNING_BOOKS_POOL, per_author=False)]
+    steps[0].args["for_reading"] = True
     for rank in range(_LEARNING_BOOKS_POOL):
         steps.append(PlanStep(
             tool="book_readability", args={},

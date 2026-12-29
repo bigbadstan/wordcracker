@@ -20,7 +20,8 @@ from .builders._common import PlanStep, QueryPlan
 from .entities import AUTHOR_ALIASES, Entities
 from .plan import build
 
-_EDITABLE = {"author_vocab", "author_top_words", "book_vocab", "word_contexts",
+_AUTHOR_SOURCES = {"author_closest", "author_lookup", "author_metadata"}
+_EDITABLE = _AUTHOR_SOURCES | {"author_vocab", "author_top_words", "book_vocab", "word_contexts",
              "learning_books", "top_authors_books", "book_recommendation"}
 _STRING_FIELDS = {
     "book_id": r"PG[1-9]\d{0,8}",
@@ -60,7 +61,7 @@ def _read_scope(scope: dict) -> tuple[str, Entities] | None:
     entity = Entities()
     name = fields.pop("author_name", None)
     if name is not None:
-        _require(isinstance(name, str) and re.fullmatch(r"[\wÀ-ÿ ,’'-]{1,100}", name)
+        _require(isinstance(name, str) and re.fullmatch(r"[\wÀ-ÿ .(),’'-]{1,100}", name)
                  and "author_label" in fields)
     for k, v in fields.items():
         if k in _STRING_FIELDS:
@@ -73,7 +74,7 @@ def _read_scope(scope: dict) -> tuple[str, Entities] | None:
                 # literal prefix. Never accept a regex supplied on the wire.
                 _require(entity.author_regex.endswith(",") and
                          name.startswith(entity.author_regex.removeprefix("^") + " "))
-                entity.author_regex = "^" + name
+                entity.author_regex = _literal_selector(name)
         elif k == "pos_filter":
             _require(isinstance(v, list) and 1 <= len(v) <= 8 and all(
                 isinstance(tag, str) and re.fullmatch(r"[A-Z]{2,8}", tag) for tag in v))
@@ -94,15 +95,74 @@ def _read_scope(scope: dict) -> tuple[str, Entities] | None:
         else:
             raise ValueError("Unknown research filter")
         setattr(entity, k, v)
+    _require(label not in _AUTHOR_SOURCES or bool(entity.author_regex and not entity.book_id))
     _require(not entity.book_title or entity.book_id)
     if label == "word_timeline":
         return None
     return label, entity
 
 
-def _scope(plan: QueryPlan) -> dict:
+def _literal_selector(name: str) -> str:
+    # Parentheses and periods occur in canonical catalogue names. The
+    # client may send a literal name, never a regular expression.
+    return "^" + re.sub(r"([().])", r"\\\1", name)
+
+
+def _pivot_scope(e, author: str) -> dict:
+    """Bind the principal author returned by the tool, never a neighbour."""
+    alias = AUTHOR_ALIASES.get(e.author_label)
+    if (not alias or not isinstance(author, str) or not e.author_regex or
+            not re.fullmatch(r"[\wÀ-ÿ .(),’'-]{1,100}", author)):
+        return {}
+    if alias.endswith(","):
+        if not author.startswith(alias.removeprefix("^") + " "):
+            return {}
+        if e.author_regex not in (alias, "^" + author) and not re.search(e.author_regex, author, re.I):
+            return {}
+        scope = {"intent": "author_closest", "author_label": e.author_label, "author_name": author}
+    elif re.search(alias, author, re.I):
+        scope = {"intent": "author_closest", "author_label": e.author_label}
+    else:
+        return {}
+    _read_scope(scope)
+    return scope
+
+
+def recover_style_scope(question: str) -> dict:
+    """Recover a pre-3.0.1 pivot using the same local corpus selector.
+
+    Legacy saved tables contain only neighbours. Re-resolve the question
+    belonging to the selected record, without inspecting answer Markdown.
+    """
+    if not isinstance(question, str) or not 1 <= len(question) <= 512:
+        return {}
+    from .intent import classify
+    if classify(question).label != "author_closest":
+        return {}
+    e = edits.extract(question)
+    if (not e.author_regex or e.author_label not in AUTHOR_ALIASES or e.multi_author_regex
+            or e.book_id or e.multi_book_titles):
+        return {}
+    from scripts.rag_tools import _burrows_load, _burrows_pivot
+    from .builders.author import _burrows_selector
+    try:
+        cache = _burrows_load()
+        pivot = _burrows_pivot(cache, _burrows_selector(e.author_regex)) if cache is not None else None
+        return _pivot_scope(e, pivot[1]) if pivot else {}
+    except (ImportError, OSError, ValueError, KeyError, TypeError, re.error):
+        return {}
+
+
+def _scope(plan: QueryPlan, results=()) -> dict:
     label = "author_top_words" if plan.intent == "book_top_words" else plan.intent
     e = plan.entities
+    if label == "author_closest":
+        if e.multi_author_regex or len(results) != 1:
+            return {}
+        r = results[0]
+        if not r.ok or r.tool != "author_influences" or not isinstance(r.data, dict):
+            return {}
+        return _pivot_scope(e, r.data.get("pivot_author"))
     if (label not in _EDITABLE | {"word_timeline"} or e.multi_author_regex or
             e.multi_book_ids or e.multi_book_titles or e.author_clarify_candidates):
         return {}
@@ -113,7 +173,7 @@ def _scope(plan: QueryPlan) -> dict:
     scope = {"intent": label}
     if e.author_regex and not e.book_id:
         if AUTHOR_ALIASES.get(e.author_label) != e.author_regex:
-            scope["author_name"] = e.author_regex.removeprefix("^")
+            scope["author_name"] = re.sub(r"\\([ ().'-])", r"\1", e.author_regex.removeprefix("^"))
         scope["author_label"] = e.author_label
     for k in (*_STRING_FIELDS, "pos_filter", "top_n", "year_from", "year_to", "exclude_archaic"):
         if k == "word" and label != "word_contexts":
@@ -272,6 +332,15 @@ class Turn:
                                    "_prior_words_total": len(words)})
             return build("translate_word_list", e)
         scope = _read_scope(source.get("scope", {}))
+        if switched := edits.author_transition(question, scope):
+            self.action = "edit"
+            return switched
+        transition = edits.reading_transition(question, scope)
+        if transition is not None:
+            plan, inherited = transition
+            if inherited:
+                self.action = "edit"
+            return plan
         if scope:
             label, e = scope
             if history._is_propn_removal(question) and label == "author_vocab":
@@ -295,7 +364,7 @@ class Turn:
                 return edits._clarify(question, "Уточните, что подобрать по стране — книги или авторов?",
                                       "Which should I filter by country, books or authors?")
         # Fresh seeds (including explicit word lists) never consume an old answer.
-        return edits.resolve(question, [])
+        return edits.resolve(question, [], reading_checked=True)
 
     def finish(self, plan: QueryPlan, results, partial: bool) -> dict:
         if partial:
@@ -304,7 +373,11 @@ class Turn:
         words = _table_words(tables)
         if self.action in ("define", "export"):
             words = list(plan.entities.raw_misc["_prior_words"])
-        scope = _scope(plan)
+        scope = _scope(plan, results)
+        # Derived word lists are snapshots in the same branch. Keep its
+        # original filters, not the unrelated latest turn in the transcript.
+        if self.source and self.action in {"common", "usage", "level", "translate", "define", "export"}:
+            scope = dict(self.source["scope"])
         if not words and not scope and not tables:
             return {"version": 1, "result": None}
         result = {"id": uuid.uuid4().hex, "intent": plan.intent, "words": words,

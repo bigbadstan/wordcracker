@@ -2686,6 +2686,13 @@ def author_attribution(text: str, top: int = 5) -> dict:
     }
 
 
+def _burrows_pivot(cache, author_regex):
+    """Same catalogue identity for the live operation and old notebook snapshots."""
+    pat = re.compile(author_regex, re.IGNORECASE)
+    matches = ((i, a) for i, a in enumerate(cache["authors"]) if pat.search(a))
+    return max(matches, key=lambda item: int(cache["book_counts"][item[0]]), default=None)
+
+
 def author_influences(author_regex: str, top: int = 10) -> dict:
     """Authors stylistically nearest to a given one by Burrows Delta.
 
@@ -2698,17 +2705,12 @@ def author_influences(author_regex: str, top: int = 10) -> dict:
     if cache is None:
         return {"error": "burrows vectors not built"}
     import numpy as np
-    # Match author_regex against trained author list
-    pat = re.compile(author_regex, re.IGNORECASE)
-    matches = [(i, a) for i, a in enumerate(cache["authors"]) if pat.search(a)]
-    if not matches:
+    pivot = _burrows_pivot(cache, author_regex)
+    if pivot is None:
         return {"error": "author not in burrows training set",
                 "author_regex": author_regex,
                 "hint": "the index covers authors with >=3 books and >=20k tokens"}
-    if len(matches) > 1:
-        # Pick the one with the most books in training for stability
-        matches.sort(key=lambda im: -int(cache["book_counts"][im[0]]))
-    pivot_idx, pivot_author = matches[0]
+    pivot_idx, pivot_author = pivot
     pivot_vec = cache["vectors"][pivot_idx]
     diff = np.abs(cache["vectors"] - pivot_vec).mean(axis=1)
     diff[pivot_idx] = np.inf  # don't return the author themselves

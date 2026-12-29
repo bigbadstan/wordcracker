@@ -32,7 +32,7 @@ def test_reading_not_vocabulary(question):
     assert p.intent == "learning_books"
     assert p.entities.country is None
     assert p.steps[0].tool == "top_books_by_downloads"
-    assert p.steps[0].args == {"top": 10, "lang": "en"}
+    assert p.steps[0].args == {"top": 10, "for_reading": True, "lang": "en"}
     assert [s.tool for s in p.steps[1:]] == ["book_readability"] * 10
     assert "уровень B1" in " ".join(p.render_notes)
 
@@ -45,7 +45,7 @@ def test_correction_keeps_exact_level_and_language_without_model():
     assert p.entities.cefr == "B1"
     assert p.entities.lang_hint == "en"
     assert p.steps[0].tool == "top_books_by_country"
-    assert p.steps[0].args == {"country": "GB", "lang": "en", "top": 10}
+    assert p.steps[0].args == {"country": "GB", "lang": "en", "top": 10, "for_reading": True}
     assert "уровень B1" in " ".join(p.render_notes)
     assert "GB" in " ".join(p.render_notes)
     assert p.steps[1].inject_result_as == "pg_id@0"
@@ -148,7 +148,9 @@ def test_books_are_not_authors(question, country, n):
     assert first.args == {"country": country, "top": n, "lang": "en"}
 
 
-def test_streamed_correction_uses_scoped_pool_and_skips_missing_ranks():
+def test_streamed_correction_uses_scoped_pool_and_skips_missing_ranks(tmp_path, monkeypatch):
+    monkeypatch.setattr(top_books, "_TEXTS", tmp_path)
+    (tmp_path / "pg20.txt").write_text("Readable edition.")
     from scripts.v2 import rag_v2
     from scripts.v2._types import ToolResult
 

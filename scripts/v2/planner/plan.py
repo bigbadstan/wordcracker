@@ -204,6 +204,11 @@ def build(intent: str, entities: Entities) -> QueryPlan:
             ),
             explain="conflicting exclusive book languages",
         )
+    # A recommendation carrying an explicit CEFR needs measured editions,
+    # even if a classifier chose the more general popularity intent.
+    if (intent == "book_recommendation" and entities.cefr and not entities.multi_author_regex
+            and not entities.year_from and not entities.year_to):
+        intent = "learning_books"
     fn = PLAN_BUILDERS.get(intent)
     if fn is None:
         # Sprint 19+ — smart recipe when entities are rich

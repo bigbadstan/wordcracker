@@ -11,7 +11,8 @@ from dataclasses import replace
 
 from scripts.v2.lexeme import WORD as _LEXEME
 from .builders._common import PlanStep, QueryPlan
-from .entities import KNOWN_BOOKS, Entities, extract
+from .entities import KNOWN_BOOKS, Entities, extract, _LEVEL_RE
+from scripts.v2.patterns.registry import conflicting_book_languages
 from .history import is_repeat_request
 from .intent import classify
 from .plan import build
@@ -115,6 +116,9 @@ _READING = re.compile(
     r"(?:без архаизмов|without archaic words)", re.I)
 
 
+_LANGUAGE_EDIT = re.compile(r"(?:на \w+(?: языке)?|in [a-z]+)", re.I)
+
+
 def _change(q: str):
     simple = q.strip(" .?!").casefold()
     tail = _PREFIX.sub("", simple)
@@ -122,6 +126,10 @@ def _change(q: str):
         return ("examples" if m[2] else "count"), int(m[1])
     if _POS.fullmatch(tail):
         return "pos", extract(q).pos_filter
+    if _LANGUAGE_EDIT.fullmatch(tail):
+        e = extract(q)
+        if e.lang_hint and not e.book_id and not e.author_regex:
+            return "language", e.lang_hint
     if _READING.fullmatch(tail):
         e = extract(q)
         if e.cefr or e.country or e.exclude_archaic:
@@ -154,7 +162,7 @@ def _seed(q: str):
     if e.author_regex and not e.book_id and _SIGNATURE.search(q):
         return "author_vocab", replace(e, word=None)
     label = classify(q).label
-    if (label == "learning_books"
+    if (label in ("learning_books", "book_recommendation")
             or label == "top_authors_books" and e.top_n
             or label in ("book_vocab", "author_top_words") and e.book_id
             or label == "author_vocab" and e.author_regex and not e.book_id
@@ -166,7 +174,9 @@ def _seed(q: str):
 def _apply(label, e, kind, value):
     if kind == "count" or kind == "examples" and label == "word_contexts":
         return replace(e, top_n=value)
-    if kind == "reading" and label == "learning_books":
+    if kind == "language" and label in _READING_RESULTS:
+        return replace(e, lang_hint=value)
+    if kind == "reading" and label in _READING_RESULTS:
         return replace(e, country=value.country or e.country, cefr=value.cefr or e.cefr,
                        level=value.level or e.level,
                        exclude_archaic=e.exclude_archaic or value.exclude_archaic)
@@ -175,7 +185,10 @@ def _apply(label, e, kind, value):
     if kind == "book" and e.book_id and label in ("book_vocab", "author_top_words", "word_contexts"):
         return replace(e, book_id=value.book_id, book_title=value.book_title,
                        author_regex=None, author_label=None)
-    if kind == "author" and e.author_regex and label in ("author_vocab", "top_authors_books", "book_recommendation", "author_top_words"):
+    if kind == "author" and (label in {"learning_books", "book_recommendation"} or
+                              e.author_regex and label in {"author_vocab", "top_authors_books",
+                                                           "author_top_words", "author_closest",
+                                                           "author_lookup", "author_metadata"}):
         return replace(e, author_regex=value.author_regex, author_label=value.author_label,
                        author_clarify_candidates=value.author_clarify_candidates)
     if kind == "word" and label == "word_contexts":
@@ -183,8 +196,124 @@ def _apply(label, e, kind, value):
     return None
 
 
-def resolve(question: str, history: list[dict] | None) -> QueryPlan | None:
+_BOOKS = re.compile(
+    r"\b(?:книг[аиуе]?|роман(?:ы|ов)?|рассказ(?:ы|ов)?|произведени[еяй]|"
+    r"(?:по|про)?читать|чтения|books?|novels?|stories|read(?:ing)?)\b", re.I)
+_SUITABILITY = re.compile(
+    r"\b(?:подо?йд[еуё]\w*|подход\w*|осил\w*|справлюсь|по силам|для меня|мне по уровню|"
+    r"suitable|suit me|too (?:hard|difficult)|can i manage|my level)\b", re.I)
+_FOCUS = re.compile(r"\b(?:его|е[её]|него|не[её]|этого автора|у автора|этой писательницы|"
+                    r"у него|у не[её]|от него|от не[её]|his|her|him|that author|this author)\b", re.I)
+_OTHER_TOPIC = re.compile(
+    r"\b(?:слов\w*|лексик\w*|цитат\w*|перев\w*|выгруз\w*|частот\w*|этимолог\w*|"
+    r"word\w*|vocabulary|translate|quotes?|frequency|collocat\w*|isbn|pg\d+)\b", re.I)
+_RESET = re.compile(
+    r"\b(?:вообще|в целом|по всему корпусу|любых авторов|без привязки|без ограничения по автору|"
+    r"других (?:авторов|писателей)|any author|in general|across the corpus)\b", re.I)
+_PLURAL_AUTHOR = re.compile(r"\b(?:из них|этих авторов|этих писателей|у них|их книги|"
+                            r"of them|their books|(?:these|those) authors)\b", re.I)
+_READING_RESULTS = {"learning_books", "book_recommendation"}
+
+
+_EXCLUSION = re.compile(
+    r"(?i:\b(?:не (?:у |его\b|е[её]\b)|кроме |исключая |except |other than |not by ))"
+    r"|(?i:\bне )(?=[A-ZА-ЯЁ])")
+# Signals of a new subject the catalogue parser may not recognise. Never
+# silently substitute the last author for a different name.
+_UNRESOLVED_NAME = re.compile(
+    r"(?i:\b(?:books? by|novels? by|written by|книг[аиуе]? у|почитать у) )"
+    r"(?!(?i:него|не[её]|них|этого|этой|him|her|them|this|that)\b)\w+"
+    r"|(?i:\b(?:книг[аиуе]?|романы|рассказы|читать|у|by) )(?!(?:[ABC][12]|CEFR)\b)[А-ЯЁA-Z][а-яёa-z]+"
+    r"|(?i:\b\w+['’]s books\b)")
+_SIGNATURE_FOCUS = re.compile(
+    r"\b(?:(?:фирменн|характерн|типичн|любим)\w* (?:слов|лексик)\w*|словарь|лексик[ау]|"
+    r"signature words|distinctive words|vocabulary)\b", re.I)
+
+
+def author_transition(question, scope):
+    """A focused author can lead to a different analysis in this branch."""
+    if not scope or not scope[1].author_regex or scope[1].book_id:
+        return None
+    if not (_FOCUS.search(question) and _SIGNATURE_FOCUS.search(question)):
+        return None
+    e = extract(question)
+    if (e.author_regex or e.book_id or e.book_title or e.cefr or _EXCLUSION.search(question)
+            or _RESET.search(question) or _UNRESOLVED_NAME.search(question)):
+        return None
+    return build("author_vocab", replace(e, author_regex=scope[1].author_regex,
+                                         author_label=scope[1].author_label, word=None))
+
+
+def reading_transition(question: str, scope=None, *, transcript=None):
+    """Switch task while carrying only applicable subject/reading filters.
+
+    Book counts from a style ranking, POS filters and previous time ranges
+    are not reading constraints. A new explicit author replaces the focus.
+    The returned flag controls lineage, including a deliberate topic reset.
+    """
+    q = " ".join(question.strip(" .?!").split())
+    books, level = _BOOKS.search(q), _LEVEL_RE.search(q)
+    related = _FOCUS.search(q) or _SUITABILITY.search(q) or _PLURAL_AUTHOR.search(q)
+    if not (books or level or related) or _OTHER_TOPIC.search(q) or conflicting_book_languages(q):
+        return None
+    if scope is None and transcript and len(transcript) >= 2:
+        user, reply = transcript[-2:]
+        if user.get("role") == "user" and reply.get("role") == "assistant":
+            from .research import recover_style_scope, _read_scope
+            scope = _read_scope(recover_style_scope(user.get("content", "")))
+    label, prev = scope or (None, None)
+    reading = label in _READING_RESULTS
+    focused = bool(prev and prev.author_regex and not prev.book_id)
+    if not (level and (books or related) or focused and (books or level or related)):
+        return None
+    if (not level and not related and not re.fullmatch(
+            r"(?:(?:и|а|теперь|посоветуй|покажи|какие|что|and|which|what|show|me) )*"
+            r"(?:книги|романы|рассказы|почитать|читать|books|novels|to read)", q, re.I)):
+        return None
+    if not books and not related and not re.fullmatch(
+            r"(?:(?:а|теперь|если|для|только|у меня|на|уровень|уровня|и|now|for|what about|at) )*"
+            r"[abc][12]", q, re.I):
+        return None
+    e = extract(question)
+    if (e.book_id or e.book_title or e.multi_book_titles or e.multi_author_regex or
+            e.year_from or e.year_to or e.word and not books):
+        return None
+    if (_EXCLUSION.search(q) or not e.author_regex and _UNRESOLVED_NAME.search(q)):
+        return _clarify(q, "Уточните полное имя автора, чьи книги нужно подобрать.",
+                        "Please give the full name of the author to include."), False
+    if label == "author_closest" and _PLURAL_AUTHOR.search(q) and not e.author_regex:
+        return _clarify(q, "Уточните, чьи книги проверить. Назовите одного из авторов в таблице.",
+                        "Which author's books should I check? Name an author in the table."), True
+    # A new broad request explicitly filtered by country or language
+    # must not inherit an unrelated author's name.
+    inherit = bool((focused or reading) and not _RESET.search(q)
+                   and (_FOCUS.search(q) or not e.country and not e.lang_hint))
+    if e.author_regex:
+        if (focused and inherit and e.author_regex.endswith(",") and
+                prev.author_regex.startswith(e.author_regex)):
+            e = replace(e, author_regex=prev.author_regex, author_label=prev.author_label,
+                        author_clarify_candidates=[])
+        elif not reading:
+            inherit = False
+    elif inherit and focused:
+        e = replace(e, author_regex=prev.author_regex, author_label=prev.author_label)
+    elif _FOCUS.search(q) and not focused:
+        return _clarify(q, "Уточните, какого автора вы имеете в виду.", "Which author do you mean?"), False
+    if inherit and reading:
+        e = replace(e, country=e.country or prev.country, lang_hint=e.lang_hint or prev.lang_hint,
+                    cefr=e.cefr or prev.cefr, level=e.level or prev.level,
+                    exclude_archaic=e.exclude_archaic or prev.exclude_archaic,
+                    top_n=e.top_n or prev.top_n)
+    if not e.cefr and not books and not e.level:
+        return _clarify(q, "С каким уровнем чтения сравнить книги? Например, B1 или B2.",
+                        "Which reading level should I check, for example B1 or B2?"), inherit
+    return build("learning_books" if e.cefr or e.level else "book_recommendation", e), inherit
+
+
+def resolve(question: str, history: list[dict] | None, *, reading_checked=False) -> QueryPlan | None:
     history = (history or [])[-50:]
+    if not reading_checked and (target := reading_transition(question, transcript=history)):
+        return target[0]
     if plan := _list_plan(question, history):
         return plan
     if _FREQUENT.search(question) or _SIGNATURE.search(question):

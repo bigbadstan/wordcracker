@@ -26,6 +26,8 @@ declare global {
     authHeaders():Record<string,string>;
     check(response:Response):Response;
     history():Array<{role:"user"|"assistant";content:string}>;
+    requestHistory?(question:string, turns:ReturnType<typeof WCAccount.history>,
+                   research?:ReturnType<Notebook["context"]> & Partial<Operation>):ReturnType<typeof WCAccount.history>;
   };
   var WCResearch: {
     mount(target:HTMLElement, opts:{

@@ -20,6 +20,7 @@ from http.cookies import SimpleCookie, CookieError
 from pathlib import Path
 
 MAX_STATE = 2 * 1024 * 1024
+_STYLE_RECOVERY_LIMIT = 12
 SESSION_TTL = 7 * 86400
 LOGIN_TTL = 600
 SESSION = "__Host-wordcracker"
@@ -168,6 +169,68 @@ def _verify(credential, audience):
         raise Denied(401) from None
 
 
+def _restored_notebook(raw):
+    """Enrich old style comparisons in one owner's response, never in SQLite.
+
+    The legacy tables list neighbours, not the author being compared. Only
+    the original question of that exact result may identify its author.
+    """
+    state = json.loads(raw) if raw else None
+    items = state.get("items") if isinstance(state, dict) else None
+    if not isinstance(items, list) or len(items) > 150:
+        return state
+    candidates = [
+        item for item in reversed(items) if isinstance(item, dict)
+        and item.get("intent") == "author_closest" and item.get("action") == "query"
+        and item.get("kind") == "scope" and item.get("words") == []
+        and item.get("scope", {}) == {} and isinstance(item.get("question"), str)
+        and len(item["question"]) <= 512 and item["question"].strip()
+    ]
+    if not candidates:
+        return state
+    # Keep room for the next {state,revision} request. An upgrade must
+    # never force the browser to prune another result on its next save.
+    available = MAX_STATE - 64 - len(raw.encode())
+    if available <= 0:
+        return state
+    try:
+        from scripts.v2.planner.research import recover_style_scope, validate
+    except ImportError:
+        return state
+
+    # Prioritise the active branch, then newest results. Don't cache
+    # questions across accounts or do unbounded resolution at sign-in.
+    candidates.sort(key=lambda item: item.get("id") != state.get("activeId"))
+    recovered = {}
+    for item in candidates:
+        question = item["question"]
+        if question not in recovered:
+            if len(recovered) >= _STYLE_RECOVERY_LIMIT:
+                continue
+            recovered[question] = None
+            try:
+                scope = recover_style_scope(question)
+                if (not isinstance(scope, dict) or scope.get("intent") != "author_closest"
+                        or not scope.get("author_label")):
+                    continue
+                size = len(_encoded(scope).encode())
+                if size > 8000:
+                    continue
+                validate({"version": 1, "source": {"id": item["id"], "scope": scope, "words": []}})
+                recovered[question] = (scope, size)
+            except Exception:
+                # Optional recovery must not make a saved notebook inaccessible.
+                continue
+        if recovered[question] is None:
+            continue
+        scope, size = recovered[question]
+        growth = size - 2 if "scope" in item else size + len(',"scope":')
+        if growth <= available:
+            item["scope"] = scope
+            available -= growth
+    return state
+
+
 def _bootstrap(headers, now):
     client, _, _ = _config()
     with _database() as db:
@@ -180,7 +243,7 @@ def _bootstrap(headers, now):
                              (row["subject"],)).fetchone()
             return {"mode": "account", "name": row["display"], "csrf": row["csrf"],
                     "expires": row["expires"], "revision": doc["revision"],
-                    "state": json.loads(doc["notebook"]) if doc["notebook"] else None}, []
+                    "state": _restored_notebook(doc["notebook"])}, []
         # A browser-bound, single-use challenge. Do not keep a bearer token
         # in JS storage or send the Google credential to the chat pipeline.
         proof = secrets.token_urlsafe(32)

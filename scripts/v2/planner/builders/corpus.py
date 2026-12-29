@@ -6,6 +6,8 @@ Phase 4 / T4 (REMEDIATION_BRIEF) — extracted from plan.py.
 """
 from __future__ import annotations
 
+import re
+
 from scripts.v2.planner.entities import Entities
 from scripts.v2.planner.builders._common import PlanStep, QueryPlan
 
@@ -18,10 +20,23 @@ def _plan_introduction(e: Entities) -> QueryPlan:
     )
 
 
+_BOOK_COUNT = re.compile(
+    r"(?:сколько (?:у тебя |всего )?(?:книг|книжек)(?: всего| сейчас)?"
+    r"(?: в (?:корпусе|базе(?: данных)?|коллекции|библиотеке)| у тебя)?(?: сейчас| всего)?"
+    r"|how many books(?: are there| do you have| are available)?"
+    r"(?: in (?:the |your )?(?:corpus|collection|database|library))?(?: in total)?)"
+)
+
+
 def _plan_corpus_meta(e: Entities) -> QueryPlan:
+    # Only plain totals can skip the detailed overview. Questions about
+    # coverage, authors, years or index progress still need its other data.
+    raw = (e.raw_misc or {}).get("raw_text") or ""
+    text = " ".join(raw.casefold().split()).rstrip(" ?!.")
+    args = {"count_only": True} if _BOOK_COUNT.fullmatch(text) else {}
     return QueryPlan(
         intent="corpus_meta", entities=e,
-        steps=[PlanStep(tool="corpus_overview", args={})],
+        steps=[PlanStep(tool="corpus_overview", args=args)],
         expected_cost="cheap",
         explain="вызову corpus_overview",
     )

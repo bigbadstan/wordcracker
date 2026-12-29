@@ -131,16 +131,8 @@ def author_influences(author_regex: str, top: int = 10) -> ToolResult:
         raw.setdefault("metric_explanations", []).extend([
             {"metric": "burrows_delta",
               "direction": "LOWER = closer style (distance metric, NOT influence strength)",
-              "scale": "typically 0.3-1.5; <0.5 stylistic kin, >0.8 distant",
-              "interpret": "Hawthorne 0.4506 closer to Melville's style than Stevenson 0.4763 — the LOWER, the more similar"},
-            {"metric": "jaccard_top200",
-              "direction": "HIGHER = more shared signature words (similarity, not distance)",
-              "scale": "0-1; intersection ÷ union of top-200 affinity words",
-              "interpret": "0.15 jaccard = 30 shared words out of 200"},
-            {"metric": "ensemble_score",
-              "direction": "LOWER = closer (Borda rank average of Burrows + Jaccard, normalized as distance)",
-              "scale": "0-1",
-              "interpret": "ensemble combines two metrics — robust against single-metric outliers"},
+              "scale": "non-negative distance within this training corpus",
+              "interpret": "Compare distances to the same author. No absolute cutoff is calibrated."},
         ])
     result = ToolResult.success(
         tool="author_influences", data=raw,
