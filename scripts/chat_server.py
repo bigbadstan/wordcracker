@@ -355,7 +355,8 @@ const HIST_MAX_BYTES = 200 * 1024;
 const HIST_MAX_TURNS = 50;
 const REQUEST_LIMIT = 64 * 1024;
 function chatPayload(question, history, research) {
-  const turns = history.slice(-HIST_MAX_TURNS).map(({role, content}) => ({role, content}));
+  const wireHistory = WCAccount.requestHistory?.(question, history, research) ?? history;
+  const turns = wireHistory.slice(-HIST_MAX_TURNS).map(({role, content}) => ({role, content}));
   let body = JSON.stringify({question, history: turns, research});
   // clean_history uses JSON separators with spaces (+4 per turn).
   while (turns.length && (composerByteSize(body) > REQUEST_LIMIT ||
@@ -1501,14 +1502,9 @@ def _warmup():
     just take their first call slow path as they did before."""
     import sys as _sys, time as _time
     try:
-        from rag_tools import _get_chroma_collection_with_embedder
+        from scripts.v2.search_startup import warm_index
         t = _time.perf_counter()
-        col = _get_chroma_collection_with_embedder()
-        # Touch the index with a one-result query so HNSW segments load.
-        try:
-            col.query(query_texts=["warmup"], n_results=1)
-        except Exception:
-            pass
+        warm_index()
         print(f"[chat] chromadb+embedder warmed in {_time.perf_counter()-t:.1f}s",
               file=_sys.stderr, flush=True)
     except Exception as e:
@@ -1534,15 +1530,9 @@ def _warmup():
     # → FAIL) vs 7.7s warm. One tiny representative pair forces _load() +
     # predict (warms torch kernels too) without depending on corpus hits.
     try:
-        from scripts.v2.scoring import REGISTRY, ScoringQuery
+        from scripts.v2.search_startup import warm_reranker
         t = _time.perf_counter()
-        rk = REGISTRY.get("bge_reranker")
-        if rk is not None:
-            rk.compute(ScoringQuery(
-                kind="retrieval_rerank",
-                target="warmup probe",
-                candidates=[("warm", "a short representative passage for warmup")],
-            ))
+        warm_reranker()
         print(f"[chat] BGE reranker warmed in {_time.perf_counter()-t:.1f}s",
               file=_sys.stderr, flush=True)
     except Exception as e:

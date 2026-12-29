@@ -78,13 +78,20 @@ def _warmup() -> None:
     """Pre-load ChromaDB + the query embedder (CUDA, CPU-fallback — see
     rag_tools._resolve_embedder_device) so the first user query doesn't
     pay the ~30s cold cost. Mirrors chat_server's startup warmup."""
+    from scripts.v2.search_startup import warm_index, warm_reranker
+    _warm["embedder"] = False
     try:
-        from scripts import rag_tools
-        rag_tools._get_chroma_collection_with_embedder()
-        _warm["embedder"] = True
-        log.info("warmup: chroma collection + query embedder ready")
+        warm_index()
     except Exception:
-        log.exception("warmup failed — first query pays the cold cost")
+        log.exception("warmup failed while opening the search index")
+        return
+    try:
+        warm_reranker()
+    except Exception:
+        # Optional reranking must not block lexical and semantic search.
+        log.exception("optional reranker warmup failed")
+    _warm["embedder"] = True
+    log.info("warmup: index and query embedder ready")
 
 
 @asynccontextmanager

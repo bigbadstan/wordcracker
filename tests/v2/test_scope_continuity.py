@@ -31,7 +31,7 @@ def _history(*turns):
 def test_level_with_intervening_language(q):
     p = _plan(q)
     assert p.intent == "learning_books"
-    assert p.steps[0].args == {"lang": "en", "top": 10}
+    assert p.steps[0].args == {"lang": "en", "top": 10, "for_reading": True}
     assert p.entities.cefr == "B1" and len(p.steps) == 11
     assert p.entities.exclude_archaic == ("без архаизмов" in q)
 

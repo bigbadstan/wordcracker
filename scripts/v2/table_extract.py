@@ -118,7 +118,7 @@ def _generic_extract(tool: str, data: Any) -> list[dict]:
         tables: list[dict] = []
         record_keys = [k for k, v in data.items()
                        if isinstance(k, str) and not k.startswith("_")
-                       and _is_record_list(v)]
+                       and k != "metric_explanations" and _is_record_list(v)]
         for key in record_keys:
             name = tool if len(record_keys) == 1 else f"{tool}.{key}"
             t = _table_from_records(name, data[key])

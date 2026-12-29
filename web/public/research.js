@@ -61,12 +61,19 @@
     return b;
   }
 
+  const validAuthor = name => typeof name === "string" && name.length <= 96 &&
+    /^[\p{L} .,'’\-]+$/u.test(name) && /\p{L}/u.test(name);
+  function author(scope) {
+    return [scope?.author_name, scope?.author_label].find(validAuthor)?.trim() || "";
+  }
+
   function description(item) {
     const s = item.scope || {};
     const tags = [];
     if (labels[item.action]) tags.push(labels[item.action]);
     if (item.kind === "collection") tags.push("Подборка");
-    if (s.author_label) tags.push(s.author_label);
+    const name = author(s);
+    if (name) tags.push(name);
     if (s.book_title || s.book_id) tags.push([s.book_title, s.book_id].filter(Boolean).join(" · "));
     if (s.word) tags.push(s.word);
     if (Array.isArray(s.pos_filter)) tags.push(...s.pos_filter.map(p => parts[p] || p));
@@ -411,8 +418,7 @@
         }
         const f = form(body, () => {
           const a = first.value.trim(), b = second.value.trim();
-          const valid = name => !name || (/^[\p{L} .,'’\-]+$/u.test(name) && /\p{L}/u.test(name));
-          if (!valid(a) || (!examples && !valid(b)))
+          if ((a && !validAuthor(a)) || (!examples && b && !validAuthor(b)))
             return announce("Введите имя или фамилию автора без цифр и специальных символов.");
           if (examples) {
             if (a && b) return announce("Укажите автора или издание, только одно из двух.");
@@ -433,7 +439,7 @@
         first.maxLength = 96;
         second.maxLength = examples ? 10 : 96;
         if (examples && item.scope?.book_id) second.value = item.scope.book_id;
-        else if (item.scope?.author_label) first.value = item.scope.author_label;
+        else first.value = author(item.scope);
         submitButton(f, examples ? "Показать" : "Сравнить");
         if (examples) body.append(node("p", null, "Оставьте оба поля пустыми для поиска по всему корпусу."));
       });

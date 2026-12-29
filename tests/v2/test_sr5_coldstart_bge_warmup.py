@@ -61,7 +61,7 @@ class BGEStartupWarmup(unittest.TestCase):
         # Make the chroma warm a no-op-by-exception (it's wrapped in
         # try/except in _warmup, so this just skips that block).
         try:
-            import rag_tools as rt
+            from scripts import rag_tools as rt
             self._rt = rt
             self._orig_chroma = rt._get_chroma_collection_with_embedder
 

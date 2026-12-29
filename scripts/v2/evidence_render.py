@@ -257,7 +257,77 @@ def _format_keyness(sections: list[str], ru: bool) -> str:
     return "\n\n".join(sections)
 
 
-def _scores(results: list[ToolResult], ids: set[str]) -> dict[str, tuple[float, str]]:
+def _name_key(value: str) -> str:
+    """Compare literal PG names in either order, retaining every initial."""
+    if not isinstance(value, str):
+        return ""
+    # PG expands initials in parentheses, e.g. Wodehouse, P. G. (Pelham Grenville).
+    value = re.sub(r"(?<=\.)\s+\([\w' -]+\)$", "", value.strip()).replace("’", "'").casefold()
+    if not value or any(not ch.isalpha() and ch not in " .,'-" for ch in value):
+        return ""
+    first, comma, rest = value.partition(",")
+    if comma:
+        # PG can append a title, e.g. "Tolstoy, Leo, graf". Retain the
+        # qualifier as part of the identity instead of dropping it.
+        given, extra, title = rest.partition(",")
+        if not first.strip() or not given.strip() or extra and (not title.strip() or "," in title):
+            return ""
+        value = given + (", " + title if extra else "") + " " + first
+    return " ".join(value.replace(".", " ").split())
+
+
+def _reading_name(selector: str) -> str:
+    name = selector.removeprefix("^").removesuffix("$").replace(r"\.", ".")
+    name = name.replace(r"\(", "(").replace(r"\)", ")")
+    if not selector.startswith("^") or not _name_key(name.removesuffix(",")):
+        raise ValueError("Invalid author")
+    return name
+
+
+def _reading_heading(name: str, ru: bool) -> str:
+    return ("**Автор — " if ru else "**Author — ") + _label(name) + "**"
+
+
+def _reading_pool(pool: list, selector: str) -> list:
+    """Never evaluate a selector as a regex, or combine distinct namesakes."""
+    name = _reading_name(selector)
+    key = _name_key(name.removesuffix(","))
+    surname, comma, given = name.partition(",")
+    # The resolver shortens dominant names to one token, e.g. ^Doyle, Arthur.
+    # Require a word boundary, the full surname and a single consistent author.
+    prefix = comma and not selector.endswith("$") and len(_name_key(given).split()) <= 1
+    family, first = _name_key(surname), _name_key(given)
+    found = []
+    seen = set()
+    authors = set()
+    for row in pool:
+        if not isinstance(row, dict):
+            continue
+        pg = row.get("id")
+        if not isinstance(pg, str) or not re.fullmatch(r"PG[1-9][0-9]*", pg):
+            continue
+        if pg in seen:
+            raise ValueError("Duplicate edition")
+        seen.add(pg)
+        author = row.get("author")
+        actual = _name_key(author)
+        if not actual:
+            continue
+        if actual != key:
+            if not prefix or not actual.endswith(" " + family):
+                continue
+            if "," in author and _name_key(author.partition(",")[0]) != family:
+                continue
+            if first and not actual.startswith((first + " ", first + ",")):
+                continue
+        authors.add(actual)
+        found.append(row)
+    if len(authors) != 1:
+        raise ValueError("Unconfirmed author")
+    return found
+
+
+def _scores(results: list[ToolResult], ids: set[str], author_key: str = "") -> dict[str, tuple[float, str]]:
     """Never join by position. Ignore failed, missing, conflicting or unrelated scores."""
     seen = set()
     scores = {}
@@ -273,6 +343,8 @@ def _scores(results: list[ToolResult], ids: set[str]) -> dict[str, tuple[float, 
                 or r.data.get("pg_id") != pg or r.data.get("id", pg) != pg
                 or r.data_validity == DataValidity.BROKEN or r.data.get("user_uploaded")):
             continue
+        if author_key and "author" in r.data and _name_key(r.data["author"]) != author_key:
+            continue
         ease = r.data.get("flesch_reading_ease")
         cefr = r.data.get("cefr_heuristic")
         if type(ease) not in (int, float) or not isfinite(ease) or not isinstance(cefr, str):
@@ -284,13 +356,13 @@ def _scores(results: list[ToolResult], ids: set[str]) -> dict[str, tuple[float, 
 
 
 def _reading(plan: QueryPlan, books: dict[str, list[str]], results: list[ToolResult],
-             ru: bool) -> list[str]:
+             ru: bool, author_key: str = "") -> list[str]:
     from scripts.v2.planner.builders.learning import _CEFR_BANDS, _LEVEL_BANDS, learning_book_cefr
 
     e = plan.entities
     target = learning_book_cefr(e)
     levels = _CEFR_BANDS[target] if target else _LEVEL_BANDS.get(e.level)
-    scores = _scores(results, set(books))
+    scores = _scores(results, set(books), author_key)
     # Rank by ease, preserving download order for ties. Prefer an exact
     # match over a boundary band even when that boundary is easier.
     ordered = sorted((pg for pg in books if pg in scores), key=lambda pg: -scores[pg][0])
@@ -301,9 +373,26 @@ def _reading(plan: QueryPlan, books: dict[str, list[str]], results: list[ToolRes
     candidates = [pg for pg in eligible if not levels or scores[pg][1] in levels]
     exact = [pg for pg in candidates if not target or scores[pg][1] == target]
     picks = exact[:e.top_n or 5]
+    ranked = bool(author_key and target)
+    bands = ("A1", "A2", "B1", "B1-B2", "B2", "C1", "C2", "C2+")
+    boundary = [pg for pg in eligible if scores[pg][1] == "B1-B2" and target in ("B1", "B2")]
+    easier = []
+    if ranked:
+        # Prefer the nearest lower band. Retain the ease ordering within it.
+        easier = [pg for pg in eligible if pg not in boundary and
+                  bands.index(scores[pg][1]) < bands.index(target)]
+        easier.sort(key=lambda pg: -bands.index(scores[pg][1]))
+    priority = exact + boundary + easier if ranked else picks + candidates
+    display = ordered + [pg for pg in books if pg not in scores]
+    if e.top_n:
+        # Score the full pool before limiting visible results.
+        display = list(dict.fromkeys(priority + eligible + display))[:e.top_n]
     notes = []
     if picks:
         title = books[picks[0]][0]
+        if ranked:
+            notes.append(f"В выборке есть точное совпадение с уровнем {target}." if ru else
+                         f"The sample contains an exact match for {target}.")
         notes.append(f"Начните с **{title}**." if ru else f"Start with **{title}**.")
     elif not scores:
         notes.append("Оценить сложность этих книг не удалось." if ru else
@@ -311,14 +400,21 @@ def _reading(plan: QueryPlan, books: dict[str, list[str]], results: list[ToolRes
     elif not eligible:
         notes.append("Все оценённые книги попали в исключённую категорию." if ru else
                      "All rated books fell into the excluded category.")
+    elif ranked:
+        notes.append(f"Среди оценённых книг нет точного совпадения с уровнем {target}." if ru else
+                     f"No exact match for {target} among the rated books.")
+        if boundary and boundary[0] in display:
+            title = books[boundary[0]][0]
+            notes.append(f"Пограничный вариант — **{title}** (B1-B2)." if ru else
+                         f"Borderline option — **{title}** (B1-B2).")
+        if easier and easier[0] in display:
+            title, level = books[easier[0]][0], scores[easier[0]][1]
+            notes.append(f"Для более лёгкого чтения попробуйте **{title}** ({level})." if ru else
+                         f"For an easier read, try **{title}** ({level}).")
     else:
         notes.append("Среди оценённых книг нет точного совпадения с заданным уровнем." if ru else
                      "No rated book matched your level exactly.")
     rows = []
-    display = ordered + [pg for pg in books if pg not in scores]
-    if e.top_n:
-        # Score the full pool, then limit the visible list, with exact matches first.
-        display = list(dict.fromkeys(picks + candidates + eligible + display))[:e.top_n]
     for pg in display:
         if pg not in scores:
             rows.append([*books[pg], "—", "—", "Нет оценки" if ru else "Unrated"])
@@ -328,6 +424,12 @@ def _reading(plan: QueryPlan, books: dict[str, list[str]], results: list[ToolRes
             status = "**Рекомендую**" if ru else "**Recommended**"
         elif pg in exact:
             status = "Подходит" if ru else "Match"
+        elif ranked and pg in boundary:
+            status = "Пограничный уровень" if ru else "Borderline"
+        elif ranked and pg in easier:
+            status = f"Легче {target}" if ru else f"Easier than {target}"
+        elif ranked and pg in eligible:
+            status = f"Сложнее {target}" if ru else f"Harder than {target}"
         elif pg in candidates:
             status = "Соседний уровень" if ru else "Nearby level"
         elif pg not in eligible:
@@ -370,10 +472,14 @@ def _ranked_books(plan: QueryPlan, results: list[ToolResult], ru: bool) -> str |
     country = args.get("country")
     if bool(country) != (source.tool == "top_books_by_country") or country != e.country:
         return None
+    scope = ""
+    if learning and e.author_regex:
+        scope = _reading_heading(_reading_name(e.author_regex).removesuffix(","), ru) + "\n\n"
     if not source.ok:
         if country and source.error and source.error.type == "not_found":
-            return (f"Нет разметки авторов по стране {_label(country)}. Подборка не составлена." if ru else
-                    f"Author location data for {_label(country)} is unavailable. No books were selected.")
+            return scope + (
+                f"Нет разметки авторов по стране {_label(country)}. Подборка не составлена." if ru else
+                f"Author location data for {_label(country)} is unavailable. No books were selected.")
         return None
     d = source.data
     if (d.get("country") != country or d.get("author_regex") != e.author_regex
@@ -382,11 +488,19 @@ def _ranked_books(plan: QueryPlan, results: list[ToolResult], ru: bool) -> str |
     pool = d.get("top", [])
     if not isinstance(pool, list) or len(pool) > args["top"]:
         return None
+    author_key = ""
+    if learning and e.author_regex:
+        if ("top" not in d or source.query.get("author_regex") != e.author_regex
+                or args["lang"] != (e.lang_hint or "en")):
+            return None
+        if pool:
+            pool = _reading_pool(pool, e.author_regex)
+            author_key = _name_key(pool[0]["author"])
     if not pool:
         if country:
-            return ("Среди авторов с разметкой страны подходящих книг не найдено." if ru else
-                    "No books matched among authors with a country tag.")
-        return "По этим условиям книг не найдено." if ru else "No books matched these filters."
+            return scope + ("Среди авторов с разметкой страны подходящих книг не найдено." if ru else
+                            "No books matched among authors with a country tag.")
+        return scope + ("По этим условиям книг не найдено." if ru else "No books matched these filters.")
     books = {}
     for row in pool:
         pg = row.get("id") if isinstance(row, dict) else None
@@ -405,7 +519,11 @@ def _ranked_books(plan: QueryPlan, results: list[ToolResult], ru: bool) -> str |
         target = learning_book_cefr(e) or e.level
         if target:
             heading += " · " + _label(target)
-    sections = [f"### {heading} · {_label(d['lang'])}"]
+    sections = [_reading_heading(pool[0]["author"], ru)] if author_key else []
+    sections.append(f"### {heading} · {_label(d['lang'])}")
+    if author_key and len(pool) < len(d["top"]):
+        sections.append("Пропущены книги без подтверждённого издания или авторства." if ru else
+                        "Books with unconfirmed editions or authorship were omitted.")
     if len(books) < len(pool):
         sections.append("Повторы и строки без идентификатора издания пропущены." if ru else
                         "Duplicates and rows without an edition ID were skipped.")
@@ -425,7 +543,7 @@ def _ranked_books(plan: QueryPlan, results: list[ToolResult], ru: bool) -> str |
     if e.year_from or e.year_to:
         sections.append("Период издания не проверялся." if ru else "Publication years were not filtered.")
     if learning and d["lang"] == "en":
-        sections.extend(_reading(plan, books, results[1:], ru))
+        sections.extend(_reading(plan, books, results[1:], ru, author_key))
     else:
         if learning or e.level or e.cefr:
             sections.append("Уровень CEFR для этой выборки не проверялся." if ru else
@@ -546,6 +664,84 @@ def _temporal(plan: QueryPlan, result: ToolResult, ru: bool) -> str | None:
     return None
 
 
+def _word_card(plan, results, token, unavailable, ru):
+    """B114. Bind each facet to the requested word and its own source."""
+    word = plan.entities.word
+
+    def facet(i, field):
+        if i >= len(results):
+            return {}
+        r = results[i]
+        if (not r.ok or not isinstance(r.data, dict) or r.data.get("error")
+                or r.data_validity == DataValidity.BROKEN
+                or any(not isinstance(v, str) or v.casefold() != word.casefold()
+                       for v in (plan.steps[i].args.get(field), r.query.get(field), r.data.get(field)))):
+            return {}
+        return r.data
+
+    search, annotation, origin = facet(0, "query"), facet(1, "word"), facet(2, "word")
+    matches = search.get("matches")
+    examples = []
+    seen = set()
+    for row in matches if isinstance(matches, list) else []:
+        if not isinstance(row, dict) or row.get("language_unverified"):
+            continue
+        snippet = row.get("snippet")
+        if not isinstance(snippet, str) or snippet in seen or not (hit := token.search(snippet)):
+            continue
+        seen.add(snippet)
+        # A semantic result may be an entire passage. Keep a literal excerpt.
+        excerpt = snippet[max(0, hit.start() - 140):hit.end() + 140]
+        title = row.get("title")
+        if not isinstance(title, str) or not title.strip():
+            title = row.get("pg_id")
+        source = f"\n\n*{_label(title)}*" if isinstance(title, str) and title.strip() else ""
+        examples.append("> " + _label(excerpt) + source)
+        if len(examples) == 3:
+            break
+
+    chain = origin.get("family_chain")
+    families = ([v for v in chain if isinstance(v, str) and re.fullmatch(r"[a-zA-Z_-]+", v)]
+                if isinstance(chain, list) else [])
+    primary = origin.get("primary_family")
+    if isinstance(primary, str) and re.fullmatch(r"[a-zA-Z_-]+", primary) and primary not in families:
+        families.append(primary)
+    if not examples and not families:
+        return unavailable
+
+    def field(*keys):
+        for key in keys:
+            v = annotation.get(key)
+            if isinstance(v, str) and safe_str(v, default=""):
+                return _label(v)
+        return ""
+
+    missing = "не указано" if ru else "not provided"
+    parts = [f"### {_label(word)}"]
+    if annotation.get("propn_gate") or annotation.get("proper_noun"):
+        parts.append("имя собственное (вероятно топоним/персонаж)" if ru else
+                     "Proper name (likely a place or character).")
+    else:
+        translation = field("translation_ru", "translation")
+        caveat = (" (перевод сгенерирован моделью, не словарём)" if ru else
+                  " (model-generated translation, not a dictionary entry)")
+        parts.append(("Перевод — " if ru else "Russian translation — ") +
+                     (translation + caveat if translation else missing))
+        parts.append(("Определение на английском — " if ru else "Definition — ") +
+                     (field("definition_en", "definition") or missing))
+        pos = "Часть речи" if ru else "Part of speech"
+        parts.append(f"IPA — {field('ipa') or missing} · {pos} — {field('pos', 'pos_tag') or missing}")
+    if examples:
+        parts.extend(["**Примеры из корпуса**" if ru else "**Corpus examples**", *examples])
+    if families:
+        parts.append(("Этимология — " if ru else "Etymology — ") +
+                     ", ".join(_label(v.replace("_", " ")) for v in families))
+    else:
+        parts.append("Этимологии этого слова в данных корпуса нет" if ru else
+                     "No etymology is available in the corpus for this word.")
+    return "\n\n".join(parts)
+
+
 def _word_meaning(plan: QueryPlan, results: list[ToolResult], ru: bool) -> str | None:
     word = plan.entities.word
     if not word:
@@ -573,11 +769,11 @@ def _word_meaning(plan: QueryPlan, results: list[ToolResult], ru: bool) -> str |
         # A semantic neighbour alone is no proof the requested word exists,
         # even if the budget expired before the optional etymology lookup.
         search = results[0]
-        matches = (search.data or {}).get("matches", []) if search.ok else []
-        if len(results) == 3 and results[2].ok and (results[2].data or {}).get("family_chain"):
-            return None
-        if not any(token.search(str(m.get("snippet") or "")) for m in matches if isinstance(m, dict)):
-            return unavailable
+        if not search.query and isinstance(search.data, dict) and any(
+                isinstance(m, dict) and token.search(str(m.get("snippet") or ""))
+                for m in search.data.get("matches") or []):
+            return None  # Unscoped legacy search does not carry a verifiable word card.
+        return _word_card(plan, results, token, unavailable, ru)
     return None
 
 
@@ -627,13 +823,139 @@ def _most_frequent(plan: QueryPlan, result: ToolResult, ru: bool) -> str | None:
     return "\n\n".join(parts)
 
 
+def _style_comparison(plan: QueryPlan, results: list[ToolResult], ru: bool) -> str:
+    """Render the filtered Burrows rows, not the truncated view or scale examples."""
+    from scripts.v2.planner.builders.author import _burrows_selector
+    from scripts.v2.planner.research import _pivot_scope
+
+    e = plan.entities
+    step, = plan.steps
+    result, = results
+    if (not result.ok or result.warnings or result.tool != "author_influences"
+            or step.tool != result.tool or e.multi_author_regex or not e.author_regex
+            or result.source_info and result.source_info.has_user_uploads
+            or result.data_validity in (DataValidity.BROKEN, DataValidity.PARTIAL)):
+        raise ValueError("Incomplete style comparison")
+    top = step.args["top"]
+    selector = _burrows_selector(e.author_regex)
+    if (type(top) is not int or top <= 0 or top != (e.top_n or 10)
+            or step.args["author_regex"] != selector or result.query.get("author_regex") != selector
+            or result.query.get("top") != top):
+        raise ValueError("Inconsistent style query")
+
+    data = result.data
+    pivot, count, rows = data["pivot_author"], data["pivot_books_in_training"], data["top"]
+    # The planner escapes literal initials and often shortens the selector to
+    # a surname or one given name. Don't match "Arthurson" for "Doyle, Arthur".
+    prefix = re.sub(r"\\([ ().'-])", r"\1", selector.removeprefix("^").removesuffix("$"))
+    if (not re.fullmatch(r"[\w .(),’'-]+", prefix)
+            or not isinstance(pivot, str) or not re.fullmatch(r"[\w .(),’'-]+", pivot)
+            or not pivot.casefold().startswith(prefix.casefold())
+            or type(count) is not int or count < 1 or not isinstance(rows, list) or len(rows) > top):
+        raise ValueError("Unverified pivot or training sample")
+    suffix = pivot[len(prefix):]
+    if suffix and (selector.endswith("$") or "," in prefix and suffix[0].isalnum()):
+        raise ValueError("Mismatched author name")
+    if not rows:
+        return (f"Для **{_label(pivot)}** нет данных о близких по стилю авторах." if ru else
+                f"No stylistic neighbours are available for **{_label(pivot)}**.")
+    if result.data_validity not in (None, DataValidity.OK):
+        raise ValueError("Inconsistent style ranking")
+
+    table = []
+    seen = {pivot.casefold()}
+    previous = 0
+    for rank, row in enumerate(rows, 1):
+        name, delta, books = row["author"], row["delta"], row["books_in_training"]
+        if (not isinstance(name, str) or name.strip().casefold() in seen
+                or type(books) is not int or books < 1
+                or type(delta) not in (int, float) or not isfinite(delta) or delta < previous):
+            raise ValueError("Invalid style ranking")
+        seen.add(name.strip().casefold())
+        previous = delta
+        table.append([str(rank), _label(name), f"{delta:.4f}", str(books)])
+
+    headers = (["Место", "Автор", "Burrows Delta", "Книг в выборке"] if ru else
+               ["Rank", "Author", "Burrows Delta", "Books in sample"])
+    parts = [
+        f"### Сравнение стиля · {_label(pivot)}" if ru else f"### Style comparison · {_label(pivot)}",
+        f"Книг в выборке этого автора — {count}." if ru else
+        f"Books in the sample for this author — {count}.",
+        md_table(headers, table),
+        ("Чем меньше Burrows Delta, тем ближе авторы по частоте употребления распространённых слов. "
+         "Чем больше значение, тем заметнее различия. Такое сходство не доказывает литературного влияния."
+         if ru else
+         "A lower Burrows Delta means more similar use of common words. A higher value means greater "
+         "differences. Similarity alone does not establish literary influence."),
+    ]
+    if data.get("similarity_confidence") == "low":
+        parts.append("У ближайших авторов почти одинаковые значения Delta. "
+                     "Их порядок стоит интерпретировать с осторожностью." if ru else
+                     "There is little difference between the lowest Delta values. Treat their order with caution.")
+    if e.author_clarify_candidates:
+        parts.append("В каталоге есть однофамильцы. Для сравнения выбран автор из заголовка." if ru else
+                     "Several authors share this surname. The comparison uses the author in the heading.")
+    if plan.intent == "author_closest" and _pivot_scope(e, pivot):
+        parts.append("Можно спросить «Какие книги этого автора подойдут мне на B2?»" if ru else
+                     "You can ask “Which books by this author are suitable for B2?”")
+    return "\n\n".join(parts)
+
+
+def _book_count(results: list[ToolResult], ru: bool) -> str:
+    unavailable = ("Не удалось подтвердить число книг в корпусе." if ru else
+                   "The corpus book count could not be verified.")
+    if len(results) != 1:
+        return unavailable
+    result = results[0]
+    if (not result.ok or result.tool != "corpus_overview" or result.warnings
+            or result.data_validity not in (None, DataValidity.OK)
+            or result.query.get("count_only") is not True or not isinstance(result.data, dict)):
+        return unavailable
+    total, pg, uploads = (result.data.get(key) for key in
+                          ("raw_books_available", "raw_books_pg", "raw_books_user_uploads"))
+    if any(type(n) is not int or n < 0 for n in (total, pg, uploads)) or total != pg + uploads:
+        return unavailable
+    if ru:
+        return (f"Книг в корпусе — **{total}**. Из Project Gutenberg — {pg}, "
+                f"пользовательских загрузок — {uploads}.\n\n"
+                "Подсчёт по файлам исходных текстов. Разные издания учитываются отдельно.")
+    return (f"Books in the corpus — **{total}**. Project Gutenberg — {pg}, user uploads — {uploads}.\n\n"
+            "The count is based on source text files. Separate editions count individually.")
+
+
 def render_evidence(plan: QueryPlan, results: list[ToolResult], *,
                     question: str = "") -> str | None:
     """Return None for unsupported plans and contracts, retaining the normal renderer."""
     text = question or (plan.entities.raw_misc or {}).get("raw_text")
+    if plan.intent in ("author_closest", "author_influences"):
+        ru = any("а" <= c <= "я" or c == "ё" for c in (text or "").lower())
+        try:
+            return _style_comparison(plan, results, ru)
+        except (AttributeError, KeyError, TypeError, ValueError, OverflowError, re.error):
+            return ("Не удалось проверить данные для сравнения стиля. Подтвердить список авторов нельзя."
+                    if ru else "The style comparison could not be verified. No ranking is available.")
+    if plan.intent == "learning_books" and plan.entities.author_regex:
+        # A mismatched or unavailable author pool must never turn into a
+        # speculative recommendation from the general catalogue.
+        ru = any("а" <= c <= "я" or c == "ё" for c in (text or "").lower())
+        heading = ""
+        try:
+            name = _reading_name(plan.entities.author_regex).removesuffix(",")
+            heading = _reading_heading(name, ru) + "\n\n"
+            if results and not any(r.source_info and r.source_info.has_user_uploads for r in results):
+                body = _ranked_books(plan, results, ru)
+                if body:
+                    return body
+        except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+            pass
+        return heading + ("Не удалось подтвердить выборку для этого автора. Рекомендаций нет." if ru else
+                          "Unable to verify the sample for this author. No recommendations are available.")
     if not results or not text or any(r.source_info and r.source_info.has_user_uploads for r in results):
         return None
     ru = any("а" <= c <= "я" or c == "ё" for c in text.lower())
+    if (plan.intent == "corpus_meta" and len(plan.steps) == 1
+            and plan.steps[0].tool == "corpus_overview" and plan.steps[0].args.get("count_only") is True):
+        return _book_count(results, ru)
     if len(plan.steps) == 1 and plan.steps[0].tool in {"word_usage_reference", "word_freq_timelines"}:
         step = plan.steps[0]
         try:

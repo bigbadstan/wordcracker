@@ -158,6 +158,24 @@
     }
     return turns;
   }
-  window.WCAccount = Object.freeze({start, get model() {return model;}, history, authHeaders, check,
+  // A v1 source is self-contained. Only the repeat shortcut and the
+  // immediate author clarification use a prior pair (rag_v2._dialogue_context).
+  // Never go looking for a match in an older turn or another saved branch.
+  function requestHistory(question, turns, research) {
+    if (research?.version !== 1) return turns;
+    if (research.action || turns.length < 2) return [];
+    const q = question.trim();
+    const repeat = /^(?:повтори(?:те)?|repeat|снова|перепиши|перескажи|say\s+(?:it\s+)?again|повтор)\s*[?.!]?$/iu.test(q);
+    const name = /^[A-Za-zЀ-ӿ'][A-Za-zЀ-ӿ'-]{1,49}\s*,\s+[A-Za-zЀ-ӿ'][A-Za-zЀ-ӿ'. -]{1,99}\s*[.!?]?$/u;
+    if (!repeat && !name.test(q)) return [];
+    const [user, reply] = turns.slice(-2);
+    if (user?.role !== "user" || reply?.role !== "assistant" ||
+        !user.content?.trim() || !reply.content?.trim()) return [];
+    const clarify = /под\s+фамилией|в\s+корпусе\s+несколько\s+авторов|кого\s+ты\s+имеешь\s+в\s+виду/iu;
+    if (!repeat && (!clarify.test(reply.content) ||
+        !reply.content.toLowerCase().includes(q.replace(/[ .!?]+$/, "").toLowerCase()))) return [];
+    return [user, reply];
+  }
+  window.WCAccount = Object.freeze({start, get model() {return model;}, history, requestHistory, authHeaders, check,
     signal: session.signal});
 })();
