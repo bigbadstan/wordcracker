@@ -23,7 +23,8 @@ from pathlib import Path
 
 import anyio
 import requests as _requests
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from scripts import accounts
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
@@ -110,6 +111,31 @@ app.add_middleware(
 )
 
 
+@app.middleware("http")
+async def account_gate(request: Request, call_next):
+    if request.method == "POST" and request.url.path in ("/api/query", "/api/export/xlsx"):
+        status = await anyio.to_thread.run_sync(accounts.authorize, request.headers)
+        if status != 200:
+            return JSONResponse({}, status_code=status)
+    return await call_next(request)
+
+
+@app.post("/api/account/{operation}")
+async def account(operation: str, request: Request):
+    limit = accounts.MAX_STATE + 256 if operation == "notebook" else 24576
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > limit:
+            return JSONResponse({}, status_code=413)
+        raw.extend(chunk)
+    status, data, cookies = await anyio.to_thread.run_sync(
+        accounts.handle, operation, request.headers, bytes(raw))
+    response = JSONResponse(data, status_code=status, headers={"Cache-Control": "no-store"})
+    for cookie in cookies:
+        response.headers.append("set-cookie", cookie)
+    return response
+
+
 # ---------- health / ready ----------
 
 @app.get("/api/health")
@@ -164,6 +190,15 @@ class QueryBody(BaseModel):
     question: str = Field(min_length=1, max_length=MAX_QUESTION_CHARS)
     data_only: bool = False
     history: list[dict] | None = None
+    research: dict | None = None
+
+    @field_validator("research")
+    @classmethod
+    def check_research(cls, value):
+        from scripts.v2.planner.research import validate
+        validate(value)
+        return value
+
 
     @field_validator("question")
     @classmethod
@@ -181,7 +216,8 @@ def query(body: QueryBody):
     def frames():
         for ev in stream_answer(body.question, data_only=body.data_only,
                                 cancel_event=cancel,
-                                history=clean_history(body.history)):
+                                history=clean_history(body.history),
+                                **({"research": body.research} if body.research is not None else {})):
             yield ev["event"], public_json(ev["data"])
     return _sse_response(frames(), cancel)
 

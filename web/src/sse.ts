@@ -29,10 +29,11 @@ export async function streamSse(
 ): Promise<void> {
   const resp = await fetch(url, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...globalThis.WCAccount?.authHeaders() },
     body: JSON.stringify(body),
     signal,
   });
+  globalThis.WCAccount?.check(resp);
   if (!resp.ok || !resp.body) {
     throw new Error(`HTTP ${resp.status}`);
   }

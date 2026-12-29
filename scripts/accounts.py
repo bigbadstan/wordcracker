@@ -1,0 +1,268 @@
+"""First-party Google sessions and versioned per-account notebooks.
+
+No account DB is opened in the private, local-only deployment. With Google
+enabled, both HTTP adapters use this module and the same private SQLite
+file. Only the immutable Google subject identifies the owner. Never accept a
+user ID from the browser and never store an ID token or raw session cookie.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import secrets
+import sqlite3
+import time
+from contextlib import closing, contextmanager
+from http.cookies import SimpleCookie, CookieError
+from pathlib import Path
+
+MAX_STATE = 2 * 1024 * 1024
+SESSION_TTL = 7 * 86400
+LOGIN_TTL = 600
+SESSION = "__Host-wordcracker"
+CHALLENGE = "__Host-wc-login"
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS members (
+  subject TEXT PRIMARY KEY, revision INTEGER NOT NULL DEFAULT 0, notebook TEXT
+);
+CREATE TABLE IF NOT EXISTS logins (
+  digest TEXT PRIMARY KEY, nonce TEXT NOT NULL, expires INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+  digest TEXT PRIMARY KEY, subject TEXT NOT NULL, csrf TEXT NOT NULL,
+  display TEXT NOT NULL, expires INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS sessions_expiry ON sessions(expires);
+"""
+
+
+class Denied(Exception):
+    def __init__(self, status=403):
+        self.status = status
+
+
+def enabled():
+    return any(k in os.environ for k in ("WC_GOOGLE_CLIENT_ID", "WC_ACCOUNT_DB"))
+
+
+def _config():
+    client = os.getenv("WC_GOOGLE_CLIENT_ID", "")
+    origin = os.getenv("WC_PUBLIC_ORIGIN", "https://slovoeb.net")
+    db = Path(os.getenv("WC_ACCOUNT_DB", ""))
+    if (not re.fullmatch(r"[0-9]+-[A-Za-z0-9_-]+\.apps\.googleusercontent\.com", client)
+            or not re.fullmatch(r"https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?", origin)
+            or not db.is_absolute() or not db.parent.is_dir()):
+        raise Denied(503)
+    return client, origin, db
+
+
+@contextmanager
+def _database():
+    _, _, path = _config()
+    # The private directory must be on a persistent volume outside the
+    # corpus, public files and log exports. Both services share this file.
+    os.close(os.open(path, os.O_CREAT | os.O_WRONLY, 0o600))
+    with closing(sqlite3.connect(path, timeout=5)) as db:
+        db.row_factory = sqlite3.Row
+        db.executescript(_SCHEMA)
+        with db:
+            yield db
+
+
+def _cookie(name, value, age):
+    return f"{name}={value}; Secure; HttpOnly; Path=/; SameSite=Strict; Max-Age={age}"
+
+
+def _digest(headers, name):
+    jar = SimpleCookie()
+    try:
+        jar.load(headers.get("cookie", ""))
+    except CookieError:
+        raise Denied(401) from None
+    value = jar[name].value if name in jar else ""
+    if not re.fullmatch(r"[\w-]{43}", value, re.ASCII):
+        return ""
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def _session(db, headers, *, csrf=True):
+    row = db.execute("SELECT * FROM sessions WHERE digest=? AND expires>?",
+                     (_digest(headers, SESSION), int(time.time()))).fetchone()
+    if row is None:
+        raise Denied(401)
+    if csrf and not secrets.compare_digest(headers.get("x-wc-csrf", "").encode(), row["csrf"].encode()):
+        raise Denied()
+    return row
+
+
+def _origin(headers):
+    if headers.get("origin") != _config()[1]:
+        raise Denied()
+
+
+def authorize(headers):
+    """Gate all chat, feedback and export POSTs before processing their body."""
+    if enabled():
+        try:
+            _origin(headers)
+            with _database() as db:
+                _session(db, headers)
+        except Denied as e:
+            return e.status
+        except (OSError, sqlite3.Error):
+            return 503
+    return 200
+
+
+def _verify(credential, audience):
+    from google.auth import exceptions
+    from google.auth.transport.requests import Request
+    from google.oauth2.id_token import verify_oauth2_token
+
+    transport = Request()
+
+    def fetch(url, **kwargs):
+        kwargs["timeout"] = 6
+        return transport(url, **kwargs)
+
+    try:
+        return verify_oauth2_token(credential, fetch, audience=audience)
+    except exceptions.TransportError:
+        raise Denied(503) from None
+    except (ValueError, TypeError, KeyError, exceptions.GoogleAuthError):
+        raise Denied(401) from None
+
+
+def _bootstrap(headers, now):
+    client, _, _ = _config()
+    with _database() as db:
+        try:
+            row = _session(db, headers, csrf=False)
+        except Denied:
+            row = None
+        if row:
+            doc = db.execute("SELECT revision, notebook FROM members WHERE subject=?",
+                             (row["subject"],)).fetchone()
+            return {"mode": "account", "name": row["display"], "csrf": row["csrf"],
+                    "expires": row["expires"], "revision": doc["revision"],
+                    "state": json.loads(doc["notebook"]) if doc["notebook"] else None}, []
+        # A browser-bound, single-use challenge. Do not keep a bearer token
+        # in JS storage or send the Google credential to the chat pipeline.
+        proof = secrets.token_urlsafe(32)
+        nonce = secrets.token_urlsafe(32)
+        db.execute("DELETE FROM logins WHERE expires <= ?", (now,))
+        db.execute("DELETE FROM sessions WHERE expires <= ?", (now,))
+        if db.execute("SELECT count(*) FROM logins").fetchone()[0] >= 4096:
+            raise Denied(429)
+        db.execute("INSERT INTO logins VALUES(?,?,?)",
+                   (hashlib.sha256(proof.encode()).hexdigest(), nonce, now + LOGIN_TTL))
+    return {"mode": "login", "clientId": client, "nonce": nonce}, [
+        _cookie(CHALLENGE, proof, LOGIN_TTL)]
+
+
+def _login(headers, body, now):
+    client, _, _ = _config()
+    credential = body.get("credential")
+    if not isinstance(credential, str) or not 1 <= len(credential) <= 16384:
+        raise Denied(400)
+    with _database() as db:
+        record = db.execute("DELETE FROM logins WHERE digest=? AND expires>? RETURNING nonce",
+                            (_digest(headers, CHALLENGE), now)).fetchone()
+    if record is None:
+        raise Denied(401)
+    claims = _verify(credential, client)
+    subject = claims.get("sub")
+    if (not isinstance(subject, str) or not 1 <= len(subject) <= 255
+            or claims.get("aud") != client or claims.get("azp", client) != client
+            or claims.get("iss") not in ("https://accounts.google.com", "accounts.google.com")
+            or claims.get("nonce") != record[0] or type(claims.get("exp")) is not int
+            or claims["exp"] <= int(time.time())):
+        raise Denied(401)
+    display = claims.get("name") or claims.get("given_name") or "Мой аккаунт"
+    session = secrets.token_urlsafe(32)
+    with _database() as db:
+        db.execute("INSERT OR IGNORE INTO members(subject) VALUES(?)", (subject,))
+        db.execute("DELETE FROM sessions WHERE digest=?", (_digest(headers, SESSION),))
+        db.execute("INSERT INTO sessions VALUES(?,?,?,?,?)",
+                   (hashlib.sha256(session.encode()).hexdigest(), subject, secrets.token_urlsafe(32),
+                    str(display)[:100], now + SESSION_TTL))
+    return {"ok": True}, [_cookie(CHALLENGE, "", 0), _cookie(SESSION, session, SESSION_TTL)]
+
+
+def _save(db, subject, body):
+    state, revision = body.get("state"), body.get("revision")
+    if type(revision) is not int or not 0 <= revision < 2**53 or not isinstance(state, dict):
+        raise Denied(400)
+    from scripts.v2.planner.research import validate
+    items, lists = state.get("items"), state.get("collections")
+    if (not isinstance(items, list) or len(items) > 150 or not isinstance(lists, list)
+            or len(lists) > 50 or set(state) != {"activeId", "items", "collections", "selected"}):
+        raise Denied(400)
+    seen = set()
+    active = None
+    for item in items:
+        if (not isinstance(item, dict) or not isinstance(item.get("question"), str)
+                or not isinstance(item.get("answer_md"), str)
+                or item.get("kind") not in ("scope", "words", "collection")):
+            raise Denied(400)
+        src = {k: item.get(k) for k in ("id", "scope", "words")}
+        validate({"version": 1, "source": src})
+        if src["id"] in seen:
+            raise Denied(400)
+        seen.add(src["id"])
+        if src["id"] == state["activeId"]:
+            active = src
+    if state["activeId"] is not None and active is None:
+        raise Denied(400)
+    validate({"version": 1, "source": active, "selected": state["selected"]})
+    for row in lists:
+        if not isinstance(row, dict) or not isinstance(row.get("name"), str) or not 1 <= len(row["name"]) <= 80:
+            raise Denied(400)
+        validate({"version": 1, "source": {"id": "list", "scope": {}, "words": row.get("words")}})
+    raw = json.dumps(state, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    if len(raw.encode()) > MAX_STATE:
+        raise Denied(413)
+    changed = db.execute("UPDATE members SET notebook=?, revision=revision+1 WHERE subject=? AND revision=?",
+                         (raw, subject, revision))
+    if changed.rowcount != 1:
+        raise Denied(409)
+    return {"revision": revision + 1}
+
+
+def handle(path, headers, raw):
+    """Return (status, JSON object, Set-Cookie values). HTTP adapters never log raw."""
+    now = int(time.time())
+    try:
+        if not enabled():
+            return (200, {"mode": "local"}, []) if path == "bootstrap" else (404, {}, [])
+        _origin(headers)
+        if (headers.get("x-wc-client") != "1"
+                or headers.get("content-type", "").split(";")[0].lower() != "application/json"):
+            raise Denied()
+        body = json.loads(raw)
+        if not isinstance(body, dict):
+            raise Denied(400)
+        if path == "bootstrap":
+            data, cookies = _bootstrap(headers, now)
+        elif path == "google":
+            data, cookies = _login(headers, body, now)
+        else:
+            with _database() as db:
+                db.execute("BEGIN IMMEDIATE")
+                session = _session(db, headers)
+                if path == "logout":
+                    db.execute("DELETE FROM sessions WHERE digest=?", (session["digest"],))
+                    data, cookies = {"ok": True}, [_cookie(SESSION, "", 0)]
+                elif path == "notebook":
+                    data, cookies = _save(db, session["subject"], body), []
+                else:
+                    raise Denied(404)
+        return 200, data, cookies
+    except Denied as e:
+        return e.status, {}, []
+    except (TypeError, ValueError, RecursionError, OverflowError):
+        return 400, {}, []
+    except (sqlite3.Error, OSError, ImportError):
+        return 503, {}, []

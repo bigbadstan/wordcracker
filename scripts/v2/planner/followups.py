@@ -174,7 +174,7 @@ def _apply(label, e, kind, value):
     if kind == "book" and e.book_id and label in ("book_vocab", "author_top_words", "word_contexts"):
         return replace(e, book_id=value.book_id, book_title=value.book_title,
                        author_regex=None, author_label=None)
-    if kind == "author" and e.author_regex and label in ("author_vocab", "top_authors_books"):
+    if kind == "author" and e.author_regex and label in ("author_vocab", "top_authors_books", "book_recommendation", "author_top_words"):
         return replace(e, author_regex=value.author_regex, author_label=value.author_label,
                        author_clarify_candidates=value.author_clarify_candidates)
     if kind == "word" and label == "word_contexts":

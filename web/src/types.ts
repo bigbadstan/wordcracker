@@ -31,6 +31,7 @@ export type StopReason = "complete" | "max_iterations" | "tool_error";
 
 export interface DoneEnvelope {
   query_id: string;
+  research?: {version: number; result: unknown; keep?: boolean};
   answer_md: string;
   tables: Table[];
   entities: unknown[]; // always [] until S10

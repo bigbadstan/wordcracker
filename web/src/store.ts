@@ -54,7 +54,7 @@ interface ChatState {
   partial: boolean;
   setQuestion: (q: string) => void;
   setDataOnly: (v: boolean) => void;
-  send: (q?: string) => Promise<void>;
+  send: (q?: string, operation?: Operation) => Promise<void>;
   abort: () => void;
   exportXlsx: () => Promise<void>;
 }
@@ -68,6 +68,7 @@ export const useChat = create<ChatState>((set, get) => ({
   history: [],
   clearHistory: () => {
     get().abort();
+    globalThis.WCAccount?.model?.clear();
     set({ history: [], question: "", status: "idle", answer: "", tables: [], trace: [],
           toolTrace: [], error: null, stopReason: null, partial: false });
   },
@@ -89,7 +90,7 @@ export const useChat = create<ChatState>((set, get) => ({
     set({ status: "idle", answer: "", tables: [], trace: [], toolTrace: [], error: null });
   },
 
-  send: async (q) => {
+  send: async (q, operation) => {
     const question = (q ?? get().question).trim();
     if (!question || get().status === "streaming") return;
     if ([...question].length > 4000) {
@@ -100,6 +101,8 @@ export const useChat = create<ChatState>((set, get) => ({
     const request = new AbortController();
     controller = request;
     const { history, dataOnly } = get();
+    const notebook = globalThis.WCAccount?.model;
+    const research = notebook ? {...notebook.context(), ...operation} : undefined;
     const timer = setTimeout(() => request.abort(), 180_000);
     let sawError = false;
     let overBudget = false;
@@ -118,7 +121,7 @@ export const useChat = create<ChatState>((set, get) => ({
     try {
       await streamSse(
         "/api/query",
-        { question, data_only: dataOnly, history },
+        { question, data_only: dataOnly, history, research },
         ({ event, data }) => {
           if (controller !== request) return;
           switch (event) {
@@ -176,6 +179,9 @@ export const useChat = create<ChatState>((set, get) => ({
               }
               const complete = env.stop_reason === "complete";
               const context = env.answer_md.trim() ? env.answer_md : dataOnly ? tableHistory(env.tables) : "";
+              if (complete && !env.partial && !missed && !env.tool_trace.some(t => !t.ok) && env.research) {
+                notebook?.commit(env.research, question, context, env.tables);
+              }
               set({
                 status: complete ? "done" : "error",
                 partial: !complete || env.partial === true || missed || env.tool_trace.some(t => t.ok === false),
@@ -212,9 +218,10 @@ export const useChat = create<ChatState>((set, get) => ({
     if (!tables.length) return;
     const resp = await fetch("/api/export/xlsx", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...globalThis.WCAccount?.authHeaders() },
       body: JSON.stringify({ tables, filename: "wordcracker_export.xlsx" }),
     });
+    globalThis.WCAccount?.check(resp);
     if (!resp.ok) {
       set({ error: `экспорт не удался: HTTP ${resp.status}` });
       return;

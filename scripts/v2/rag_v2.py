@@ -21,7 +21,9 @@ import os
 import time
 import threading
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, NamedTuple
+from scripts.v2.planner.research import Turn
+from scripts.v2.research_tools import render_action
 
 import requests
 
@@ -1104,7 +1106,9 @@ def _execution_status(rr, request_budget):
     failed = [e for e in rr.events if e.kind == "step_done" and not e.result.ok]
     if failed and (any(not e.optional for e in failed) or not any(r.ok for r in rr.results)):
         return True, "tool_error"
-    return bool(failed), "complete"
+    incomplete_set = any(r.tool == "research_word_set" and r.data_validity == "partial"
+                         for r in rr.results)
+    return bool(failed) or incomplete_set, "complete"
 
 
 def _final_status(rr, request_budget, verdict, answer, render_meta):
@@ -1178,6 +1182,14 @@ def _dispatch_render(
     if evidence_only or _expired(request_budget):
         return _deadline_answer(question, plan, results)
     if results and not _detect_user_uploads(results)[0]:
+        if len(plan.steps) == 1 and plan.steps[0].tool == "research_word_set":
+            ru = any("а" <= c <= "я" or c == "ё" for c in question.casefold())
+            exact = render_action(plan, results, ru)
+            if exact is not None:
+                return exact, {"deterministic": True, "view_type": "evidence",
+                               "estimate": plan.steps[0].args["action"] in ("level", "translate")}
+            if any(r.ok for r in results):
+                raise ValueError("Unverified research result")
         exact = render_evidence(plan, results, question=question)
         if exact is not None:
             return exact, {"deterministic": True, "view_type": "evidence"}
@@ -1213,6 +1225,8 @@ def _render_source(intent, meta):
         return "static"
     if meta.get("fallback_reason"):
         return "fallback"
+    if meta.get("estimate"):
+        return "estimate"
     return "evidence" if meta.get("deterministic") else "model"
 
 
@@ -1265,71 +1279,28 @@ class _ToolPipelineEmpty(Exception):
     pass
 
 
-# ---------- ask() — non-streaming ----------
+class _Planned(NamedTuple):
+    intent: int_mod.IntentMatch
+    entities: ent_mod.Entities
+    plan: plan_mod.QueryPlan
+    dag: object
+    v4_followup_used: bool
+    v4_followup_report: object
+    v4_planner_used: bool
+    v4_planner_report: object
 
 
-def ask(
-    question: str,
-    history: list[dict] | None = None,
-    model: str = DEFAULT_MODEL,
-    ollama_host: str = DEFAULT_OLLAMA_HOST,
-    **kwargs,
-) -> dict:
-    """Run the planner pipeline. Returns a v1-compatible dict.
+def _plan_turn(question, history, turn, _v5_env, cancel_event=None) -> _Planned:
+    """The JSON, chat SSE and web SSE transports share one planning decision.
 
-    {"answer", "tool_calls", "iterations", "model", "elapsed_sec", "intent", "stop_reason"}
+    A notebook operation or scoped edit precedes model planning. Legacy callers
+    with no notebook retain the bounded transcript resolver.
     """
-    t0 = time.perf_counter()
-    # v5 Phase 5 — optional envelope (trace + budget). None when flag off.
-    _v5_env = _v5_pipeline_envelope(question, engine="v2")
-
-    # Sprint 22+ Round 12 post-deploy — «повтори / repeat» short-circuit.
-    # Stan 2026-05-20: «повтори» without other context triggered v4
-    # LLM-planner which returned a CLARIFY IN ARABIC because qwen3:14b
-    # on bare ultra-short input picks a random target language. The
-    # correct behavior is trivial: return the previous assistant turn
-    # verbatim. No LLM, no router, no risk of language drift.
-    if history_mod.is_repeat_request(question):
-        prev = history_mod.last_assistant_message(history)
-        if prev:
-            return {
-                "answer": prev,
-                "stop_reason": "complete",
-                "tool_calls": [],
-                "iterations": 0,
-                "model": model,
-                "elapsed_sec": round(time.perf_counter() - t0, 2),
-                "intent": "repeat",
-                "intent_confidence": 1.0,
-                "via": "repeat-shortcut",
-            }
-        # No prior — fall through to clarify
-        return {
-            "answer": "Пока нечего повторить — задай свой первый вопрос.",
-            "stop_reason": "complete",
-            "tool_calls": [],
-            "iterations": 0,
-            "model": model,
-            "elapsed_sec": round(time.perf_counter() - t0, 2),
-            "intent": "clarify",
-            "intent_confidence": 1.0,
-            "via": "repeat-no-history",
-        }
-
-    # Sprint 20+ — v4 LLM planner takes over for follow-up turns when
-    # the feature flag is on. Stan 2026-05-19 («отдать всё v4 для
-    # post-followup queries»): rules-based followup logic accumulated
-    # 5 different reroute branches (translate / propn-remove / rerank /
-    # expand / context-swap), each with whitelist gaps and flag-contract
-    # gaps documented in the pipeline trace. LLM sees the prior user
-    # message + prior assistant response + tool catalog and composes
-    # the right DAG — including enrich_word chains for translation,
-    # stricter affinity re-runs for «убери имена», cross-tool combos.
-    # When flag is off, the rules path continues exactly as before.
     v4_followup_used = False
     v4_followup_report = None
     dag = None
-    local_plan = history_mod.local_followup_plan(question, history)
+    local_plan = (turn.resolve(question) if turn is not None else
+                  history_mod.local_followup_plan(question, history))
     correction = None if local_plan else history_mod.scope_correction(question, history)
     if local_plan is not None:
         plan = local_plan
@@ -1340,7 +1311,7 @@ def ask(
             from scripts.v2.planner import llm_planner as _llmp
         except ImportError:
             _llmp = None
-        if _llmp is not None and _llmp.LLM_PLANNER_ENABLED and _planning_open(_v5_env):
+        if _llmp is not None and _llmp.LLM_PLANNER_ENABLED and _planning_open(_v5_env, cancel_event):
             try:
                 pres = _llmp.plan_query(question, history=history)
             except Exception:
@@ -1419,7 +1390,6 @@ def ask(
                     )
                     v4_followup_report = pres
 
-    llm_used_for = None
     if local_plan is not None or v4_followup_used or (v4_followup_report is not None
                               and v4_followup_report.clarify is not None):
         # v4 followup path already set intent / entities / plan above.
@@ -1447,7 +1417,7 @@ def ask(
         # the 35-label taxonomy when rules + history both miss.
         #
         # Sprint 14 round 2 escalation: not just intent, also entities.
-        if intent.label == "clarify" and not intent.confidence and _planning_open(_v5_env):
+        if intent.label == "clarify" and not intent.confidence and _planning_open(_v5_env, cancel_event):
             try:
                 from scripts.v2.planner import llm_intent
                 full = llm_intent.classify_and_extract(question, history)
@@ -1456,16 +1426,14 @@ def ask(
                                                   confidence=0.7,
                                                   matched_pattern="llm-fallback-full")
                     _merge_llm_entities(entities, full)
-                    llm_used_for = "intent+entities"
             except Exception:
                 pass
-        elif _needs_entity_help(intent.label, entities) and _planning_open(_v5_env):
+        elif _needs_entity_help(intent.label, entities) and _planning_open(_v5_env, cancel_event):
             try:
                 from scripts.v2.planner import llm_intent
                 full = llm_intent.classify_and_extract(question, history)
                 if full is not None:
                     _merge_llm_entities(entities, full)
-                    llm_used_for = "entities-only"
             except Exception:
                 pass
         plan = plan_mod.build(intent.label, entities)
@@ -1494,7 +1462,7 @@ def ask(
             from scripts.v2.planner import llm_planner as _llmp
         except ImportError:
             _llmp = None
-        if _llmp is not None and _llmp.LLM_PLANNER_ENABLED and _planning_open(_v5_env):
+        if _llmp is not None and _llmp.LLM_PLANNER_ENABLED and _planning_open(_v5_env, cancel_event):
             try:
                 pres = _llmp.plan_query(question, history=history)
             except Exception:
@@ -1550,6 +1518,76 @@ def ask(
                     # specific question it asked.
                     plan.clarify_question = pres.clarify
                     v4_planner_report = pres
+
+    return _Planned(intent, entities, plan, dag, v4_followup_used,
+                    v4_followup_report, v4_planner_used, v4_planner_report)
+
+
+def _checkpoint(turn, plan, results, partial):
+    if turn is None:
+        return {}
+    return {"research": turn.finish(plan, results, partial)}
+
+
+# ---------- ask() — non-streaming ----------
+
+
+def ask(
+    question: str,
+    history: list[dict] | None = None,
+    model: str = DEFAULT_MODEL,
+    ollama_host: str = DEFAULT_OLLAMA_HOST,
+    research: dict | None = None,
+    **kwargs,
+) -> dict:
+    """Run the planner pipeline. Returns a v1-compatible dict.
+
+    {"answer", "tool_calls", "iterations", "model", "elapsed_sec", "intent", "stop_reason"}
+    """
+    t0 = time.perf_counter()
+    # v5 Phase 5 — optional envelope (trace + budget). None when flag off.
+    _v5_env = _v5_pipeline_envelope(question, engine="v2")
+
+    # Sprint 22+ Round 12 post-deploy — «повтори / repeat» short-circuit.
+    # Stan 2026-05-20: «повтори» without other context triggered v4
+    # LLM-planner which returned a CLARIFY IN ARABIC because qwen3:14b
+    # on bare ultra-short input picks a random target language. The
+    # correct behavior is trivial: return the previous assistant turn
+    # verbatim. No LLM, no router, no risk of language drift.
+    if not (research and research.get("action")) and history_mod.is_repeat_request(question):
+        prev = history_mod.last_assistant_message(history)
+        if prev:
+            return {
+                "answer": prev,
+                "stop_reason": "complete",
+                "tool_calls": [],
+                "iterations": 0,
+                "model": model,
+                "elapsed_sec": round(time.perf_counter() - t0, 2),
+                "intent": "repeat",
+                "intent_confidence": 1.0,
+                "via": "repeat-shortcut",
+            }
+        # No prior — fall through to clarify
+        return {
+            "answer": "Пока нечего повторить — задай свой первый вопрос.",
+            "stop_reason": "complete",
+            "tool_calls": [],
+            "iterations": 0,
+            "model": model,
+            "elapsed_sec": round(time.perf_counter() - t0, 2),
+            "intent": "clarify",
+            "intent_confidence": 1.0,
+            "via": "repeat-no-history",
+        }
+
+    turn = Turn.read(research) if research is not None else None
+    # A selected branch is authoritative. Do not pass the unrelated tail
+    # of another branch to the planner, renderer or history backfill.
+    if turn is not None:
+        history = []
+    (intent, entities, plan, dag, v4_followup_used, v4_followup_report,
+     v4_planner_used, v4_planner_report) = _plan_turn(question, history, turn, _v5_env)
 
     if plan.needs_clarify and not v4_planner_used and _planning_open(_v5_env):
         clarify_answer = plan.clarify_question or "Уточни запрос."
@@ -1742,6 +1780,7 @@ def ask(
     return {
         "answer": answer,
         "stop_reason": stop_reason, "partial": partial,
+        **_checkpoint(turn, plan, rr.results, partial),
         "tool_calls": tool_calls,
         "iterations": len(executed),
         "critic": {
@@ -1769,6 +1808,7 @@ def ask_stream(
     cancel_event=None,
     stream_render: bool = False,
     skip_render: bool = False,
+    research: dict | None = None,
     **kwargs,
 ) -> Iterator[dict]:
     """SSE events compatible with v1 plus v2-specific intent/plan/clarify.
@@ -1798,7 +1838,7 @@ def ask_stream(
     # Sprint 22+ Round 12 post-deploy — «повтори / repeat» short-circuit
     # (stream variant). Same defense as ask() — no LLM, no router, no
     # language drift risk. Emit minimal SSE events so the UI flows.
-    if history_mod.is_repeat_request(question):
+    if not (research and research.get("action")) and history_mod.is_repeat_request(question):
         prev = history_mod.last_assistant_message(history)
         text = prev or "Пока нечего повторить — задай свой первый вопрос."
         yield {"event": "intent", "label": "repeat", "confidence": 1.0,
@@ -1809,167 +1849,13 @@ def ask_stream(
                "intent": "repeat", "stop_reason": "complete", "partial": False}
         return
 
-    # Sprint 20+ — v4 LLM planner takes the followup path. See `ask()`
-    # for the architectural decision. Mirrors the same gating logic;
-    # only difference is event emission order.
-    v4_followup_used = False
-    v4_followup_report = None
-    dag = None
-    local_plan = history_mod.local_followup_plan(question, history)
-    correction = None if local_plan else history_mod.scope_correction(question, history)
-    if local_plan is not None:
-        plan = local_plan
-        entities = plan.entities
-        intent = int_mod.IntentMatch(label=plan.intent, confidence=1.0, matched_pattern="local-followup")
-    elif history and not correction and history_mod._looks_like_followup(question):
-        try:
-            from scripts.v2.planner import llm_planner as _llmp
-        except ImportError:
-            _llmp = None
-        if _llmp is not None and _llmp.LLM_PLANNER_ENABLED and _planning_open(_v5_env, cancel_event):
-            try:
-                pres = _llmp.plan_query(question, history=history)
-            except Exception:
-                log.exception("v4 LLM planner crashed on followup (stream)")
-                pres = None
-            if pres is not None and pres.ok and pres.plan and pres.plan.steps:
-                v4_followup_used = True
-                v4_followup_report = pres
-                dag = router_mod.coalesce_timelines(pres.plan)
-                plan = router_mod._spec_stub_query_plan(dag)
-                entities = plan.entities
-                intent = int_mod.IntentMatch(
-                    label=dag.intent_hint or "v4_followup", confidence=0.9,
-                    matched_pattern="v4-followup-llm",
-                )
-            elif pres is not None and pres.clarify:
-                # Sprint 22+ Round 12 Q11/Q12: v3 rules fallback before
-                # accepting v4 clarify. Same logic as the non-stream path.
-                v3_intent_label = None
-                try:
-                    inferred = history_mod.infer_followup_intent(
-                        question, history)
-                    if inferred and inferred not in ("clarify",):
-                        v3_intent_label = inferred
-                except Exception:
-                    log.exception("v3 followup fallback failed (stream)")
-                if v3_intent_label:
-                    v3_entities = ent_mod.extract(question)
-                    v3_entities = history_mod.merge_with_history(
-                        v3_entities, history, question)
-                    try:
-                        v3_plan = plan_mod.build(v3_intent_label, v3_entities)
-                    except Exception:
-                        log.exception("v3 plan build failed (stream)")
-                        v3_plan = None
-                    if v3_plan and not v3_plan.needs_clarify and v3_plan.steps:
-                        v4_followup_report = pres
-                        intent = int_mod.IntentMatch(
-                            label=v3_intent_label, confidence=0.7,
-                            matched_pattern="v4-clarify-then-v3-rescue",
-                        )
-                        entities = v3_entities
-                        plan = v3_plan
-                    else:
-                        v4_followup_report = pres
-                        intent = int_mod.IntentMatch(
-                            label="clarify", confidence=0.5,
-                            matched_pattern="v4-followup-clarify",
-                        )
-                        entities = ent_mod.Entities()
-                        plan = plan_mod.QueryPlan(
-                            intent="clarify", entities=entities, steps=[],
-                            needs_clarify=True,
-                            clarify_question=pres.clarify,
-                            explain="v4 clarify, v3 also clarified (stream)",
-                        )
-                else:
-                    v4_followup_report = pres
-                    intent = int_mod.IntentMatch(
-                        label="clarify", confidence=0.5,
-                        matched_pattern="v4-followup-clarify",
-                    )
-                    entities = ent_mod.Entities()
-                    plan = plan_mod.QueryPlan(
-                        intent="clarify", entities=entities, steps=[],
-                        needs_clarify=True,
-                        clarify_question=pres.clarify,
-                        explain="v4 LLM planner clarify on followup (stream)",
-                    )
-
-    if local_plan is None and not v4_followup_used and (v4_followup_report is None
-                                  or v4_followup_report.clarify is None):
-        intent = int_mod.classify(question)
-        entities = ent_mod.extract(question)
-        entities = history_mod.merge_with_history(entities, history, question)
-        if correction or intent.label == "clarify":
-            inferred = correction[0] if correction else history_mod.infer_followup_intent(question, history)
-            if inferred:
-                intent = int_mod.IntentMatch(label=inferred, confidence=0.75,
-                                             matched_pattern="followup-inferred")
-    # LLM fallback for free-form phrasings (Sprint 13/14). Skip when v4
-    # followup already produced something.
-    if (local_plan is None and not v4_followup_used and v4_followup_report is None
-            and intent.label == "clarify" and not intent.confidence and _planning_open(_v5_env, cancel_event)):
-        try:
-            from scripts.v2.planner import llm_intent
-            full = llm_intent.classify_and_extract(question, history)
-            if full is not None:
-                intent = int_mod.IntentMatch(label=full["intent"],
-                                              confidence=0.7,
-                                              matched_pattern="llm-fallback-full")
-                _merge_llm_entities(entities, full)
-        except Exception:
-            pass
-    elif (local_plan is None and not v4_followup_used and _needs_entity_help(intent.label, entities)
-          and _planning_open(_v5_env, cancel_event)):
-        try:
-            from scripts.v2.planner import llm_intent
-            full = llm_intent.classify_and_extract(question, history)
-            if full is not None:
-                _merge_llm_entities(entities, full)
-        except Exception:
-            pass
-    if local_plan is None and not v4_followup_used and (v4_followup_report is None
-                                  or v4_followup_report.clarify is None):
-        plan = plan_mod.build(intent.label, entities)
-
-
-    # v4 LLM planner — mirror the rag_v2.ask() wiring for the SSE path.
-    # Stan 2026-05-19 discovered v4 wasn't firing on prod because chat-
-    # server uses ask_stream, not ask. When the rules-based path produces
-    # clarify AND WC_LLM_PLANNER=on, ask the LLM for a DAG plan and
-    # stream its execution. Otherwise the original clarify event flows
-    # through as before.
-    # Skip when followup branch already ran (avoid double Ollama call).
-    v4_planner_used = False
-    v4_planner_report = None
-    # B-R17-1 stage3.2 v3 — mirror the ask() guard: skip v4 LLM planner
-    # when rules-path emits authoritative clarify (ambiguous surname).
-    _skip_v4_planner = local_plan is not None or bool(getattr(plan, "authoritative_clarify", False))
-    if (plan.needs_clarify and not v4_followup_used
-            and v4_followup_report is None
-            and not _skip_v4_planner):
-        try:
-            from scripts.v2.planner import llm_planner as _llmp
-        except ImportError:
-            _llmp = None
-        if _llmp is not None and _llmp.LLM_PLANNER_ENABLED and _planning_open(_v5_env, cancel_event):
-            try:
-                pres = _llmp.plan_query(question, history=history)
-            except Exception:
-                log.exception("v4 LLM planner crashed (stream)")
-                pres = None
-            if pres is not None and pres.ok and pres.plan and pres.plan.steps:
-                v4_planner_used = True
-                v4_planner_report = pres
-                dag = router_mod.coalesce_timelines(pres.plan)
-                plan = router_mod._spec_stub_query_plan(dag)
-                intent = int_mod.IntentMatch(label=plan.intent, confidence=0.9,
-                                             matched_pattern="v4-llm")
-            elif pres is not None and pres.clarify:
-                plan.clarify_question = pres.clarify
-                v4_planner_report = pres
+    turn = Turn.read(research) if research is not None else None
+    # A selected branch is authoritative. Do not pass the unrelated tail
+    # of another branch to the planner, renderer or history backfill.
+    if turn is not None:
+        history = []
+    (intent, entities, plan, dag, v4_followup_used, v4_followup_report,
+     v4_planner_used, v4_planner_report) = _plan_turn(question, history, turn, _v5_env, cancel_event)
 
     if cancel_event.is_set():
         return
@@ -2090,7 +1976,8 @@ def ask_stream(
                 for r in executed],
                "iterations": len(executed),
                "elapsed_sec": round(time.perf_counter() - t0, 2),
-               "intent": intent.label, "partial": partial, "stop_reason": stop_reason}
+               "intent": intent.label, "partial": partial, "stop_reason": stop_reason,
+           **_checkpoint(turn, plan, results, partial)}
         return
     if rr.budget_exceeded:
         answer, render_meta = _dispatch_render(
@@ -2256,7 +2143,8 @@ def ask_stream(
             for r in executed],
            "iterations": len(executed),
            "elapsed_sec": round(time.perf_counter() - t0, 2),
-           "intent": intent.label, "partial": partial, "stop_reason": stop_reason}
+           "intent": intent.label, "partial": partial, "stop_reason": stop_reason,
+           **_checkpoint(turn, plan, results, partial)}
 
 
 # ---------- introduction text (no LLM) ----------

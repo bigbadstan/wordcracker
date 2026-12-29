@@ -1,0 +1,272 @@
+"""Versioned, stateless dialogue protocol. Both HTTP clients keep the notebook.
+
+One turn reads ONE immutable source plus a selection. An id establishes lineage,
+never authority to access a server object. We accept bounded user filters only.
+No executable step, regex, answer text, computed figure or client's assertion of
+frequency is trusted. Saved results are produced from live ToolResults.
+"""
+from __future__ import annotations
+
+import json
+import re
+import uuid
+from dataclasses import dataclass, field
+
+from scripts.v2.table_extract import extract_tables
+from . import followups as edits
+from .builders._common import PlanStep, QueryPlan
+from .entities import AUTHOR_ALIASES, Entities
+from .plan import build
+
+_TOKEN = re.compile(r"[a-z]+(?:['’\-][a-z]+)*", re.ASCII)
+_EDITABLE = {"author_vocab", "author_top_words", "book_vocab", "word_contexts",
+             "learning_books", "top_authors_books", "book_recommendation"}
+_STRING_FIELDS = {
+    "book_id": r"PG[1-9]\d{0,8}",
+    "book_title": r"[^\x00-\x1f<>]{1,200}",
+    "word": r"[a-zA-Z]+(?:['’\-][a-zA-Z]+)*",
+    "country": r"[A-Z]{2}",
+    "cefr": r"[ABC][12]",
+    "lang_hint": r"[a-z]{2,3}",
+    "level": r"basic|intermediate|advanced|rare",
+    "top_metric": r"books|downloads|tokens",
+}
+_PARAM_KEYS = {"usage": set(), "common": set(), "level": set(), "translate": set(),
+               "period": {"year_from", "year_to", "basis"},
+               "compare": {"author", "author2"}, "examples": {"author", "pg_id"}}
+
+
+def _require(condition):
+    if not condition:
+        raise ValueError("Invalid research context")
+
+
+def _word_list(values: list) -> list[str]:
+    _require(isinstance(values, list) and len(values) <= 200)
+    _require(all(isinstance(w, str) and len(w) <= 100 and _TOKEN.fullmatch(w) for w in values))
+    _require(len(set(values)) == len(values))
+    return values
+
+
+def _read_scope(scope: dict) -> tuple[str, Entities] | None:
+    """Restore only declarative filters, never use client-supplied tool args."""
+    _require(isinstance(scope, dict))
+    if not scope:
+        return None
+    fields = dict(scope)
+    label = fields.pop("intent", "")
+    _require(isinstance(label, str) and label in _EDITABLE | {"word_timeline"})
+    entity = Entities()
+    for k, v in fields.items():
+        if k in _STRING_FIELDS:
+            _require(isinstance(v, str) and len(v) <= 200 and re.fullmatch(_STRING_FIELDS[k], v))
+        elif k == "author_label":
+            _require(isinstance(v, str) and v in AUTHOR_ALIASES)
+            entity.author_regex = AUTHOR_ALIASES[v]
+        elif k == "pos_filter":
+            _require(isinstance(v, list) and 1 <= len(v) <= 8 and all(
+                isinstance(tag, str) and re.fullmatch(r"[A-Z]{2,8}", tag) for tag in v))
+        elif k in ("year_from", "year_to"):
+            _require(type(v) is int and 1000 <= v <= 2099)
+        elif k == "top_n":
+            _require(type(v) is int and 1 <= v <= 200)
+        elif k == "exclude_archaic":
+            _require(type(v) is bool)
+        elif k == "ngram":
+            _require(type(v) is int and 1 <= v <= 3)
+            entity.raw_misc["raw_text"] = ("", "", "bigram", "trigram")[v]
+            continue
+        else:
+            raise ValueError("Unknown research filter")
+        setattr(entity, k, v)
+    _require(not entity.book_title or entity.book_id)
+    if label == "word_timeline":
+        return None
+    return label, entity
+
+
+def _scope(plan: QueryPlan) -> dict:
+    label = "author_top_words" if plan.intent == "book_top_words" else plan.intent
+    e = plan.entities
+    if (label not in _EDITABLE | {"word_timeline"} or e.multi_author_regex or
+            e.multi_book_ids or e.multi_book_titles or e.author_clarify_candidates):
+        return {}
+    if label == "word_contexts" and (not e.book_id or not e.word or e.raw_misc.get("usage_example")):
+        return {}
+    if label == "author_vocab" and not e.author_regex or label == "book_vocab" and not e.book_id:
+        return {}
+    scope = {"intent": label}
+    if e.author_regex and not e.book_id:
+        if AUTHOR_ALIASES.get(e.author_label) != e.author_regex:
+            return {}
+        scope["author_label"] = e.author_label
+    for k in (*_STRING_FIELDS, "pos_filter", "top_n", "year_from", "year_to", "exclude_archaic"):
+        if k == "word" and label != "word_contexts":
+            continue
+        if v := getattr(e, k):
+            scope[k] = v
+    if label == "author_top_words" and plan.steps:
+        scope["ngram"] = plan.steps[-1].args.get("n", 1)
+    try:
+        _read_scope(scope)
+    except ValueError:
+        return {}
+    return scope
+
+
+def _parameters(action, params):
+    _require(isinstance(action, str) and action in _PARAM_KEYS)
+    _require(isinstance(params, dict) and set(params) <= _PARAM_KEYS[action])
+    for key, v in params.items():
+        if key in ("author", "author2"):
+            _require(isinstance(v, str) and re.fullmatch(r"[\w .,'’\-]{1,100}", v) and v.strip())
+        if key == "pg_id":
+            _require(isinstance(v, str) and re.fullmatch(r"PG[1-9][0-9]{0,8}", v))
+    if action == "period":
+        _require(all(type(params.get(k)) is int and 1000 <= params[k] <= 2099
+                     for k in ("year_from", "year_to")))
+        _require(params.get("basis", "auto") in ("auto", "pub_year"))
+    return params
+
+
+def validate(context):
+    """Called at both HTTP boundaries, before opening an event stream."""
+    if context is None:
+        return
+    _require(isinstance(context, dict) and type(context.get("version")) is int and context["version"] == 1)
+    _require(set(context) <= {"version", "source", "selected", "action", "params"})
+    source = context.get("source")
+    selected = _word_list(context.get("selected", []))
+    if source is not None:
+        _require(isinstance(source, dict) and set(source) == {"id", "words", "scope"})
+        _require(isinstance(source["id"], str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", source["id"]))
+        _read_scope(source["scope"])
+        _require(set(selected) <= set(_word_list(source["words"])))
+    else:
+        _require(not selected)
+    if "action" in context:
+        _parameters(context["action"], context.get("params", {}))
+    else:
+        _require("params" not in context)
+
+
+def _natural(q: str, has_words: bool):
+    """UI gestures and short explicit references compile to the same action."""
+    text = " ".join(q.casefold().strip(" ?!.").split())
+    if years := edits._YEARS.fullmatch(text):
+        if has_words:
+            return "period", {"year_from": int(years[1]), "year_to": int(years[2]),
+                              "basis": "pub_year" if re.search("издани|публикаци|published", text) else "auto"}
+    if edits._THESE.search(text) and edits._MODERN.search(text) and edits._USAGE.search(text):
+        return "usage", {}
+    text = re.sub(r"^(?:(?:а|теперь|пожалуйста|давай|now|please)[, ]+)+", "", text)
+    if re.fullmatch(r"(?:(?:оставь|покажи|выбери|отфильтруй) )?(?:только )?(?:самые )?"
+                    r"(?:частые|частотные|употребительные|активные|распространённые)"
+                    r"(?: слова)?(?: сейчас)?|(?:(?:keep|show) )?only (?:the )?common(?: words)?", text):
+        return "common", {}
+    if re.fullmatch(r"(?:переведи|перевод|дай перевод|translate)(?: (?:их|все|всё|эти|этих|выбранные|"
+                    r"выделенные|слова|слов|на русский|список|them|these|all|words|into russian))*", text):
+        return "translate", {}
+    if re.fullmatch(r"(?:(?:дай|покажи|приведи|show|give) )?(?:примеры|examples)(?: (?:употребления|"
+                    r"использования|для|из книг|для каждого|каждого|из корпуса|них|этих|слов|for each|for them))*", text):
+        return "examples", {}
+    if re.fullmatch(r"(?:(?:определи|покажи|оцени|какой|дай|show) )?(?:уровень |уровни )?"
+                    r"(?:cefr|уровень)(?: (?:у|для|этих|слов|них|каждого|слова|levels?|of these words))*", text):
+        return "level", {}
+    if m := re.fullmatch(r"(?:сравни(?: их| эти слова| частоты)? с|как часто (?:они|эти слова) встречаются у|"
+                         r"compare(?: them| these words)? with) ([\w .,'’\-]{1,100})", text):
+        return "compare", {"author": m[1]}
+    if has_words and re.fullmatch(r"(?:а )?(?:(?:как )?(?:сейчас|сегодня)|"
+                                  r"(?:какие|которые) (?:из них )?(?:часто )?употребляются|what about today)", text):
+        return "usage", {}
+    return None
+
+
+def _table_words(tables: list[dict]) -> list[str]:
+    """Only a single unambiguous lexical series is actionable. Never scrape Markdown."""
+    candidates = []
+    for t in tables:
+        col = next((c for c in ("word", "token", "lemma", "ngram") if c in t["columns"]), None)
+        if col is None:
+            continue
+        index = t["columns"].index(col)
+        values = [row[index] for row in t["rows"]]
+        if not all(isinstance(v, str) for v in values):
+            return []
+        words = list(dict.fromkeys(w.lower() for w in values))
+        try:
+            candidates.append(_word_list(words))
+        except ValueError:
+            return []
+    return candidates[0] if len(candidates) == 1 else []
+
+
+@dataclass
+class Turn:
+    source: dict | None = None
+    selected: list[str] = field(default_factory=list)
+    action: str = "query"
+    params: dict = field(default_factory=dict)
+
+    @classmethod
+    def read(cls, context: dict):
+        validate(context)
+        return cls(context.get("source"), context.get("selected", []),
+                   context.get("action", "query"), context.get("params", {}))
+
+    def resolve(self, question: str) -> QueryPlan | None:
+        source = self.source or {}
+        pool = source.get("words", [])
+        selected = set(self.selected)
+        words = [w for w in pool if not selected or w in selected]
+        if self.action == "query":
+            command = _natural(question, bool(words))
+            if command:
+                self.action, self.params = command
+        if self.action != "query":
+            limit = 30 if self.action in ("level", "translate") else 50
+            if not 1 <= len(words) <= limit:
+                return edits._clarify(question, f"Выберите в списке от 1 до {limit} английских слов.",
+                                      f"Please select 1–{limit} English words in a list.")
+            if self.action == "usage":
+                return QueryPlan("word_usage_reference", Entities(), [
+                    PlanStep("word_usage_reference", {"words": words})], expected_cost="cheap")
+            if self.action == "period":
+                a, b = self.params["year_from"], self.params["year_to"]
+                if not 1000 <= a <= b <= 2099:
+                    return edits._clarify(question, "Уточните порядок и диапазон годов (1000–2099).",
+                                          "Please check the order and range of years (1000–2099).")
+                return QueryPlan("word_timeline", Entities(year_from=a, year_to=b), [
+                    PlanStep("word_freq_timelines", {"words": words, "bucket_years": 25,
+                              "basis": self.params.get("basis", "auto"), "year_from": a, "year_to": b})])
+            from scripts.v2.research_tools import plan_action
+            return plan_action(question, self.action, words, self.params)
+        if change := edits._change(question):
+            if change[0] == "unknown":
+                return edits._clarify(question, "Уточните название книги или номер издания PG.",
+                                      "Please identify the book by title or PG edition ID.")
+            if scope := _read_scope(source.get("scope", {})):
+                label, e = scope
+                if new := edits._apply(label, e, *change):
+                    self.action = "edit"
+                    return build(label, new)
+            if change[0] == "reading" and change[1].country:
+                return edits._clarify(question, "Уточните, что подобрать по стране — книги или авторов?",
+                                      "Which should I filter by country, books or authors?")
+        # Fresh seeds (including explicit word lists) never consume an old answer.
+        return edits.resolve(question, [])
+
+    def finish(self, plan: QueryPlan, results, partial: bool) -> dict:
+        if partial:
+            return {"version": 1, "result": None, "keep": True}
+        tables = [table for r in results if r.ok for table in extract_tables(r.tool, r.data)]
+        words = _table_words(tables)
+        scope = _scope(plan)
+        if not words and not scope and not tables:
+            return {"version": 1, "result": None}
+        result = {"id": uuid.uuid4().hex, "intent": plan.intent, "words": words,
+                  "kind": "words" if words else "scope", "scope": scope, "action": self.action,
+                  "parent_id": self.source["id"] if self.source and self.action != "query" else None}
+        if tables and len(json.dumps(tables, ensure_ascii=False, default=str).encode()) <= 65536:
+            result["tables"] = tables
+        return {"version": 1, "result": result}

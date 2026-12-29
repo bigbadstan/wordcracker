@@ -392,7 +392,7 @@ def build_planner_prompt(*,
                           examples: Optional[list[dict]] = None,
                           ) -> str:
     """Assemble the full system prompt for the v4 LLM planner."""
-    catalog = render_catalog(build_catalog(registry=registry))
+    catalog = render_catalog(build_catalog(registry=registry, exclude={"research_word_set"}))
     ex = render_examples(examples)
     return SYSTEM_PROMPT_TEMPLATE.format(catalog=catalog, examples=ex)
 

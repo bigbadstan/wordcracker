@@ -3,6 +3,7 @@ import remarkGfm from "remark-gfm";
 import { useChat } from "./store";
 import { ResultTable } from "./components/ResultTable";
 import { ToolTrace } from "./components/ToolTrace";
+import { Research } from "./Research";
 import { useEffect, useState } from "react";
 
 function Progress() {
@@ -62,7 +63,9 @@ export function App() {
             Стоп
           </button>
         )}
-        {s.history.length > 0 && <button type="button" onClick={s.clearHistory}>Новый диалог</button>}
+        {s.history.length > 0 && <button type="button" onClick={() => {
+          if (confirm("Очистить диалог и результаты? Именованные подборки сохранятся.")) s.clearHistory();
+        }}>Новый диалог</button>}
         <label className="data-only">
           <input type="checkbox" checked={s.dataOnly} disabled={s.status === "streaming"}
             onChange={(e) => s.setDataOnly(e.target.checked)} />
@@ -70,6 +73,7 @@ export function App() {
         </label>
       </form>
 
+      <Research />
       {s.status === "streaming" && <Progress />}
       {s.error && <div className="error-banner" role="alert">⚠ {s.error}</div>}
 
@@ -84,6 +88,8 @@ export function App() {
           : critic.status === "checked" ? (critic.verified === true ? "Проверено" : "Ответ не подтверждён")
           : critic.status === "unavailable" ? "Проверка недоступна"
           : critic.status === "inconclusive" ? "Проверка не дала однозначного результата"
+          : critic.source === "estimate" ? "Оценка модели"
+          : critic.source === "evidence" && ["word_usage_reference", "research_common"].includes(String(s.trace.find(t => t.kind === "intent")?.label)) ? "Оценка wordfreq"
           : critic.source === "evidence" ? "Таблица из данных корпуса"
           : "Без дополнительной проверки"}
       </div>}

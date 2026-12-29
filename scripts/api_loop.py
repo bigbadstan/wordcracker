@@ -93,6 +93,7 @@ def stream_answer(question: str, data_only: bool = False,
     def _envelope(event: dict) -> dict:
         return {
             "query_id": query_id,
+            **({"research": event["research"]} if "research" in event else {}),
             "answer_md": answer_md,
             "tables": tables,
             "entities": [],          # always [] until Sprint 10
