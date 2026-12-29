@@ -12,6 +12,7 @@ from scripts.v2.planner.entities import Entities
 from scripts.v2.planner.builders._common import (
     PlanStep,
     QueryPlan,
+    _ambiguous_author_clarify,
     _need_book,
     _ngram_n_from_text,
     _smart_clarify_recipe,
@@ -400,6 +401,26 @@ def _plan_book_emotion(e: Entities) -> QueryPlan:
     return _need_book(e)
 
 
+def _ranked_books_step(e: Entities, top: int, *, per_author: bool = True) -> PlanStep:
+    """Filter candidates before ranking, including for readability pools."""
+    args = {"top": top, "lang": e.lang_hint or "en"}
+    if e.author_regex:
+        args["author_regex"] = e.author_regex
+    if e.country:
+        args["country"] = e.country
+        args["top"] = min(top, 100)
+    return PlanStep(tool="top_books_by_country" if e.country else "top_books_by_downloads",
+                    args=args, fan_out="author_regex" if per_author and e.author_regex else None)
+
+
+def _book_country_note(e: Entities) -> str:
+    return (
+        f"Страна автора {e.country}, язык книги {e.lang_hint or 'en'}. "
+        "DISCLOSE: страну сверяем по имеющейся разметке авторов, её охват неполный. "
+        "При отсутствии разметки сообщи об этом, не предлагай книги из общего списка."
+    )
+
+
 def _plan_book_recommendation(e: Entities) -> QueryPlan:
     """Q30: «произведения для читателя B2 без архаизмов».
 
@@ -414,8 +435,7 @@ def _plan_book_recommendation(e: Entities) -> QueryPlan:
     than silently returning Pliny / Roman Stoicism for «B2 без архаизмов».
 
     Phase 5 W-9 (2026-05-24) — stable disclosures for every declared
-    filter that `top_books_by_downloads` cannot honor at the v1 layer:
-    `level`, `country`, `year_from`/`year_to`. Before this, queries like
+    filter that cannot be honored: level and publication date. Queries like
     «что почитать на B2 без архаизмов» extracted level=intermediate AND
     exclude_archaic=True but only the archaic side got disclosed —
     level was silently dropped and the answer showed plain top-by-
@@ -423,10 +443,11 @@ def _plan_book_recommendation(e: Entities) -> QueryPlan:
     each declared filter is either really applied or consistently
     disclosed; never silently ignored.
     """
+    ambiguous = _ambiguous_author_clarify(e)
+    if ambiguous is not None:
+        return ambiguous
     lang = e.lang_hint or "en"
     notes: list[str] = []
-    # top_n: top_books_by_downloads accepts `top`, so the user's hint
-    # is the one filter we can actually honor on this builder.
     top = e.top_n or 20
     if e.exclude_archaic:
         # Stamp a render-time note so the renderer warns the user honestly
@@ -453,19 +474,9 @@ def _plan_book_recommendation(e: Entities) -> QueryPlan:
             f"ограничение, НЕ говори «отфильтровал по {e.level}»."
         )
     if e.country:
-        # top_books_by_downloads honors `lang` (corpus language) but not
-        # `country` (author origin). «британская классика» surfaces as
-        # country=GB AND lang_hint=en — lang is propagated, country is
-        # not — and the answer would silently ignore the country axis.
-        notes.append(
-            f"Пользователь указал страну ({e.country}), но top_books_by_downloads "
-            f"фильтрует по языку корпуса (lang={lang}), не по country автора. "
-            f"DISCLOSE: «выдача отсортирована по lang={lang} без отдельного "
-            f"country-фильтра; для строгого country-среза используй "
-            f"top_authors_by_country(country={e.country}) и далее "
-            f"top_books_by_downloads(author_regex=...) per author». "
-            f"НЕ замалчивай ограничение."
-        )
+        notes.append(_book_country_note(e))
+        if top > 100:
+            notes.append(f"Запрошено {top} книг. Лимит подборки по стране — 100 книг.")
     if e.year_from or e.year_to:
         notes.append(
             f"Пользователь сузил период ({e.year_from or '?'}-"
@@ -480,16 +491,13 @@ def _plan_book_recommendation(e: Entities) -> QueryPlan:
         flagged_bits.append("exclude_archaic")
     if e.level:
         flagged_bits.append(f"level={e.level}")
-    if e.country:
-        flagged_bits.append(f"country={e.country}")
     if e.year_from or e.year_to:
         flagged_bits.append(f"year={e.year_from or '?'}-{e.year_to or '?'}")
     flagged = (f" [disclosed unimplemented: {', '.join(flagged_bits)}]"
                if flagged_bits else "")
     return QueryPlan(
         intent="book_recommendation", entities=e,
-        steps=[PlanStep(tool="top_books_by_downloads",
-                        args={"top": top, "lang": lang})],
+        steps=[_ranked_books_step(e, top)],
         expected_cost="medium",
         explain=(f"popular books (lang={lang}, top={top}) → user filters by "
                  f"readability{flagged}"),
@@ -662,7 +670,7 @@ def _plan_book_extremum(e: Entities) -> QueryPlan:
         # Honour period filter when present — top_books_by_downloads
         # accepts lang but not year (it's a global popularity proxy).
         # The render note tells the renderer to disclose the limit.
-        notes = []
+        notes = [_book_country_note(e)] if e.country else []
         if e.year_from or e.year_to:
             notes.append(
                 f"Пользователь сузил период ({e.year_from or '?'}-"
@@ -672,12 +680,14 @@ def _plan_book_extremum(e: Entities) -> QueryPlan:
                 f"year-фильтра — для строгого среза по периоду пройдись "
                 f"вручную по top списку и отфильтруй по pub_year»."
             )
+        ambiguous = _ambiguous_author_clarify(e)
+        if ambiguous is not None:
+            return ambiguous
+        step = _ranked_books_step(e, 1)
         return QueryPlan(
-            intent="book_extremum", entities=e,
-            steps=[PlanStep(tool="top_books_by_downloads",
-                            args={"top": 1})],
+            intent="book_extremum", entities=e, steps=[step],
             expected_cost="medium",
-            explain="book_extremum → top_books_by_downloads(top=1)",
+            explain=f"book_extremum → {step.tool}(top=1)",
             render_notes=notes,
         )
     # W-11 plural-difficulty case — «какие книги XIX века самые сложные»,

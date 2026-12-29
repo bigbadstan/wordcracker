@@ -19,7 +19,7 @@ from scripts.v2.contracts.schemas import V1EnrichWord, V1ExportWordList
     category="learning",
     description=(
         "LLM-обогащение одного слова: translation, definition, POS, CEFR, "
-        "proper_noun verdict. Кешируется на диске в word_dictionary.json. "
+        "proper_noun verdict. Контекстные значения кешируются отдельно. "
         "Этимологию НЕ поставляет (R-28 B114) — её даёт word_etymology."
     ),
     input_schema={
@@ -36,7 +36,7 @@ from scripts.v2.contracts.schemas import V1EnrichWord, V1ExportWordList
     },
     requires=["word"],
     cost="medium",   # LLM round-trip
-    cacheable=False,  # has its own on-disk word_dictionary cache
+    cacheable=False,  # provider owns the generic and context-aware caches
     # R-28 B114 (2026-06-11) — «честный учебный контент»: учебный факт
     # без tool-опоры не публикуется (D-R28-1). Враппер стирает
     # LLM-сгенерированные etymology/family_chain/primary_family (Q4:
@@ -50,10 +50,10 @@ from scripts.v2.contracts.schemas import V1EnrichWord, V1ExportWordList
              schema=V1EnrichWord)
 def enrich_word(word: str, contexts=None, lemma_hint: str = "",
                 pos_hint: str = "", target_lang: str = "ru") -> ToolResult:
-    from scripts.learning_tools import enrich_word as _v1
-    raw = _v1(word=word, contexts=contexts or [],
-              lemma_hint=lemma_hint, pos_hint=pos_hint,
-              target_lang=target_lang)
+    # The online provider preserves the declared V1EnrichWord output shape.
+    from scripts.v2.word_annotations import enrich_word as annotate
+    raw = annotate(word=word, contexts=contexts, lemma_hint=lemma_hint,
+                   pos_hint=pos_hint, target_lang=target_lang)
     query = {"word": word, "lemma_hint": lemma_hint, "pos_hint": pos_hint,
              "target_lang": target_lang}
     if isinstance(raw, dict) and raw.get("error"):
@@ -134,7 +134,8 @@ def enrich_word(word: str, contexts=None, lemma_hint: str = "",
         elif raw.get("proper_noun") is True:
             propn_gate_reason = "LLM-вердикт proper_noun"
         if propn_gate_reason:
-            for k in ("translation_ru", "translation", "translation_en"):
+            for k in ("translation_ru", "translation", "translation_en",
+                      f"translation_{target_lang}"):
                 if raw.get(k):
                     raw[k] = ""
             raw["propn_gate"] = propn_gate_reason

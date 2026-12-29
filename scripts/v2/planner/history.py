@@ -20,6 +20,8 @@ import re
 from dataclasses import replace
 from typing import Any
 
+from scripts.v2.patterns.registry import READING_CORRECTION_RE
+
 from scripts.v2.planner.entities import (
     AUTHOR_ALIASES, KNOWN_BOOKS, Entities, extract,
 )
@@ -546,6 +548,22 @@ _FOLLOWUP_INTENT_RULES = [
 ]
 
 
+def _reading_correction(text: str, history: list[dict] | None) -> str | None:
+    """Resolve a short correction only against the preceding user turn.
+
+    Deliberately outside _looks_like_followup: that trigger delegates to
+    the model *before* the rules see the user's explicit scope.
+    """
+    if not history or not READING_CORRECTION_RE.search(text):
+        return None
+    from scripts.v2.planner.intent import classify
+    for msg in reversed(history):
+        if msg.get("role") == "user":
+            prior = msg.get("content") or ""
+            return prior if classify(prior).label in ("learning", "learning_books") else None
+    return None
+
+
 def infer_followup_intent(text: str,
                           history: list[dict] | None = None) -> str | None:
     """If `text` looks like a follow-up with implicit intent, return it.
@@ -558,6 +576,8 @@ def infer_followup_intent(text: str,
     их по количеству упоминаний» after a fresh `affinity_by_author` table
     used to clarify-out.
     """
+    if _reading_correction(text, history):
+        return "learning_books"
     # W-1 v2 (2026-05-24) — canonical-format reply to author-clarify.
     # «Marlowe, Christopher» / «Doyle, Arthur Conan» as a bare turn
     # right after an ambiguous-surname clarify must REPLAY the prior
@@ -719,6 +739,17 @@ def merge_with_history(current: Entities, history: list[dict] | None,
     surfaces as user-deceptive wrong answers, Round 8 C3-2 returned
     Shakespeare for «теперь у Марло»). The unresolved name is parked
     in raw_misc for the planner / clarify renderer to surface."""
+    reading = _reading_correction(text, history)
+    if reading:
+        prior = extract(reading)
+        return replace(
+            current,
+            cefr=current.cefr or (prior.cefr if not current.level else None),
+            level=current.level or prior.level,
+            lang_hint=current.lang_hint or prior.lang_hint,
+            exclude_archaic=current.exclude_archaic or prior.exclude_archaic,
+            top_n=current.top_n or prior.top_n,
+        )
     if not history or not _looks_like_followup(text):
         return current
     prior = _scan_history_for_entities(history)

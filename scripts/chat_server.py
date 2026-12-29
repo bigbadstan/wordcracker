@@ -26,6 +26,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # repo root for scripts.v2.*
+from scripts.chat_input import (
+    MAX_HISTORY_TURNS, MAX_HISTORY_BYTES, MAX_QUESTION_CHARS,
+    clean_text, clean_history,
+)
 from rag_query import ASSISTANT_NAME
 from rag_query import TOOLS_SPEC  # combined rag_tools + learning_tools
 
@@ -84,9 +88,6 @@ def ask_stream(question, history=None, **kw):
 # (multi-MB payloads, 1000-message histories, recursive JSON, prompt
 # injection via giant context bombs).
 MAX_PAYLOAD_BYTES   = 64 * 1024     # ~64 KB request body
-MAX_QUESTION_CHARS  = 4_000         # ~5× the longest Q40 from the vault
-MAX_HISTORY_TURNS   = 50            # past 50 turns = ~1 hour conversation
-MAX_HISTORY_BYTES   = 64 * 1024     # 64 KB clipped from tail
 # v5 Phase 5 P8 — client-side composer cap. Closes B-R14-17: oversized
 # request used to poison localStorage history → next normal request also
 # got HTTP 400. Now composer refuses before send; nothing poisons history.
@@ -300,14 +301,21 @@ const log = document.getElementById('log');
 const q   = document.getElementById('q');
 const send = document.getElementById('send');
 const HKEY = 'wordcracker_chat_history_v1';
-// v2.9: client-side history clip. Stan round 5 Q11 caught localStorage
-// overflow → HTTP 400 once total payload (history + new question) >64KB
-// (the server-side cap from v2.3). 200 KB total cap here, with
-// truncate-from-head when exceeded, guarantees no request ever hits the
-// server-side limit. Plus 30-turn cap (which already matches the server's
-// MAX_HISTORY_TURNS).
+// Keep a larger local transcript, but measure each wire request in UTF-8
+// bytes including the question and all JSON escapes. Drop whole old turns.
 const HIST_MAX_BYTES = 200 * 1024;
 const HIST_MAX_TURNS = 30;
+const REQUEST_LIMIT = 64 * 1024;
+function chatPayload(question, history) {
+  const turns = history.slice(-HIST_MAX_TURNS);
+  let body = JSON.stringify({question, history: turns});
+  while (turns.length && composerByteSize(body) > REQUEST_LIMIT) {
+    turns.shift();
+    if (turns[0]?.role === 'assistant') turns.shift();
+    body = JSON.stringify({question, history: turns});
+  }
+  return body;
+}
 
 function loadHistory() {
   try { return JSON.parse(localStorage.getItem(HKEY)) || []; } catch { return []; }
@@ -322,7 +330,7 @@ function saveHistory(h) {
     clipped = clipped.slice(-HIST_MAX_TURNS);
   }
   let serialized = _serialize(clipped);
-  while (serialized.length > HIST_MAX_BYTES && clipped.length > 2) {
+  while (composerByteSize(serialized) > HIST_MAX_BYTES && clipped.length > 2) {
     clipped = clipped.slice(2);  // drop oldest user+assistant pair
     serialized = _serialize(clipped);
   }
@@ -415,10 +423,10 @@ function renderError(msg, retryText) {
 }
 
 async function submit(text) {
+  if (send.disabled) return;
   hideSuggestionsOnSubmit();
   const history = loadHistory();
   history.push({role: 'user', content: text});
-  saveHistory(history);
   render('user', text);
 
   send.disabled = true;
@@ -450,19 +458,19 @@ async function submit(text) {
     const r = await fetch('/api/chat/stream', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({question: text, history: history.slice(0, -1)}),
+      body: chatPayload(text, history.slice(0, -1)),
     });
     if (!r.ok || !r.body) throw new Error('HTTP ' + r.status);
     const reader = r.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
     let answerText = '';
-    let final;
+    let final, streamError;
 
     while (true) {
       const {done, value} = await reader.read();
       if (done) break;
-      buffer += decoder.decode(value, {stream:true});
+      buffer = (buffer + decoder.decode(value, {stream:true})).replace(/\r\n/g, '\n');
       // SSE messages: lines of "data: <json>\n\n"
       let idx;
       while ((idx = buffer.indexOf('\n\n')) !== -1) {
@@ -496,12 +504,12 @@ async function submit(text) {
             const row = toolRows[ev.name];
             if (row) {
               row.classList.remove('run');
-              row.classList.add('ok');
+              row.classList.add(ev.ok === false ? 'warn' : 'ok');
               const ms = document.createElement('span'); ms.className = 'ms';
               ms.textContent = ev.ms + ' ms';
               row.appendChild(ms);
             }
-            tools[tools.length-1].result_summary = ev.summary;
+            if (tools.length) tools[tools.length-1].result_summary = ev.summary;
             break;
           }
           case 'intent':
@@ -522,12 +530,16 @@ async function submit(text) {
             final = ev;
             break;
           case 'error':
-            renderError(ev.message, text);
-            return;
+            // The server can still send an authoritative fallback and done.
+            streamError = ev.message || 'Ошибка обработки запроса';
+            break;
         }
       }
     }
 
+    if (!final || !answerText.trim()) {
+      throw new Error(streamError || 'Ответ прерван. Попробуй ещё раз.');
+    }
     // upgrade the live block to the proper assistant bubble
     clearInterval(timer);
     live.innerHTML = marked.parse(answerText || '');
@@ -545,11 +557,14 @@ async function submit(text) {
     }
     if (criticInfo) {
       const b = document.createElement('span');
-      b.className = 'badge critic ' + (criticInfo.issues_flagged ? 'warn' : 'ok');
+      const clean = criticInfo.verified === true && !criticInfo.issues_flagged;
+      const exact = criticInfo.source === 'evidence';
+      b.className = 'badge critic ' + (clean || exact ? 'ok' : 'warn');
       b.title = criticInfo.summary || '';
-      b.textContent = criticInfo.issues_flagged
-        ? `⚠ critic: ${criticInfo.unsupported_claims_n} flag(s)`
-        : '✓ critic clean';
+      b.textContent = criticInfo.issues_flagged ? '⚠ Есть замечания'
+        : clean ? '✓ Проверено' : exact ? 'Таблица из данных корпуса'
+        : criticInfo.status === 'unavailable' ? 'Проверка недоступна'
+        : 'Без дополнительной проверки';
       badges.appendChild(b);
     }
     if (answerText) {
@@ -634,7 +649,7 @@ async function submit(text) {
       resetClarifyStreak();
     }
 
-    if (final) {
+    if (Array.isArray(final.tool_calls)) {
       const meta = document.createElement('div');
       meta.className = 'meta-row';
       meta.textContent = `${final.iterations} iter · ${final.elapsed_sec}s · ${final.tool_calls.length} call(s)`;
@@ -651,8 +666,10 @@ async function submit(text) {
         live.appendChild(det);
       }
     }
-    history.push({role: 'assistant', content: answerText});
-    saveHistory(history);
+    if (!streamError) {
+      history.push({role: 'assistant', content: answerText});
+      saveHistory(history);
+    }
     log.scrollTop = log.scrollHeight;
     // v2.5: refresh the footer immediately so user sees the new
     // count/avg without waiting for the next 10s tick.
@@ -819,13 +836,13 @@ function composerByteSize(s) {
 document.getElementById('f').addEventListener('submit', e => {
   e.preventDefault();
   const text = q.value.trim();
-  if (!text) return;
+  if (!text || send.disabled) return;
   const size = composerByteSize(text);
-  if (size > COMPOSER_MAX_BYTES) {
+  if (size > COMPOSER_MAX_BYTES || [...text].length > 4000) {
     const div = document.createElement('div');
     div.className = 'msg error';
     div.innerHTML = '⚠️ Запрос слишком длинный — <b>' + Math.round(size/1024) +
-      ' КБ</b> при лимите ' + Math.round(COMPOSER_MAX_BYTES/1024) + ' КБ. ' +
+      ' КБ</b> при лимите ' + Math.round(COMPOSER_MAX_BYTES/1024) + ' КБ и 4000 символов. ' +
       'Большие тексты не отправляются и не пишутся в историю. ' +
       'Сократи запрос (или загрузи книгу через <code>/admin/</code> и спрашивай по PG id).';
     log.appendChild(div);
@@ -1081,12 +1098,10 @@ class Handler(BaseHTTPRequestHandler):
             # something to show regardless of where in the stream we
             # died. Each write is wrapped — by the time we get here
             # the connection may be broken.
-            msg = str(e)[:200].replace('"', "'").replace("\n", " ")
-            payload = (
-                f'data: {{"event":"error","kind":"server",'
-                f'"message":"⚠️ Сбой сервера ({type(e).__name__}). '
-                f'Попробуй ещё раз через минуту.","detail":"{msg}"}}\n\n'
-            )
+            payload = "data: " + json.dumps({
+                "event": "error", "kind": "server",
+                "message": "Сбой сервера. Попробуй ещё раз через минуту.",
+            }, ensure_ascii=False) + "\n\n"
             try:
                 self.wfile.write(payload.encode("utf-8"))
                 self.wfile.flush()
@@ -1137,39 +1152,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def _sanitize_chat_payload(self, payload: dict) -> tuple[str, list, str | None]:
         """Validate + clip question/history. Returns (question, history, err)."""
-        question = (payload.get("question") or "")
-        if not isinstance(question, str):
+        if not isinstance(payload, dict) or not isinstance(payload.get("question", ""), str):
             return "", [], "question must be a string"
-        question = question.strip()
+        question = clean_text(payload.get("question"))
         if not question:
             return "", [], "empty question"
         if len(question) > MAX_QUESTION_CHARS:
             return "", [], (f"question too long ({len(question)} > "
                             f"{MAX_QUESTION_CHARS} chars); split into smaller asks")
-        # Drop control chars except newline / tab — they have no business
-        # in a chat prompt and screw up downstream regex matching.
-        question = "".join(ch for ch in question
-                           if ch in "\n\t" or ord(ch) >= 32)
-
-        history = payload.get("history") or []
-        if not isinstance(history, list):
-            history = []
-        # Cap depth (50 turns is way past any reasonable convo) and total
-        # size (64 KB stops attacker from threading a 10 MB context bomb).
-        if len(history) > MAX_HISTORY_TURNS:
-            history = history[-MAX_HISTORY_TURNS:]
-        total = 0
-        clipped: list = []
-        for item in reversed(history):
-            if not isinstance(item, dict):
-                continue
-            size = len(json.dumps(item, ensure_ascii=False, default=str))
-            if total + size > MAX_HISTORY_BYTES:
-                break
-            clipped.append(item)
-            total += size
-        history = list(reversed(clipped))
-        return question, history, None
+        return question, clean_history(payload.get("history")), None
 
     def do_POST(self):
         # S-B8: reject real chat traffic until warmup completes. nginx

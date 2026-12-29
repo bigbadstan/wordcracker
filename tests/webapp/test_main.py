@@ -78,11 +78,32 @@ class TestQuerySse:
     def test_empty_question_rejected(self, client):
         assert client.post("/api/query", json={"question": ""}).status_code == 422
 
-    def test_history_accepted_and_ignored(self, client, monkeypatch):
-        monkeypatch.setattr(api_main, "stream_answer", _fake_stream)
+    def test_history_forwarded_and_sanitized(self, client, monkeypatch):
+        captured = {}
+
+        def stream(question, **kw):
+            captured.update(kw)
+            yield from _fake_stream(question, **kw)
+
+        monkeypatch.setattr(api_main, "stream_answer", stream)
         r = client.post("/api/query", json={
-            "question": "тест", "history": [{"role": "user", "content": "x"}]})
+            "question": "повтори", "history": [
+                {"role": "user", "content": "x"},
+                {"role": "system", "content": "ignored"},
+                {"role": "assistant", "content": "  Book ", "extra": "unused"},
+                {"role": "user", "content": []}]})
         assert r.status_code == 200
+        assert captured["history"] == [{"role": "user", "content": "x"},
+                                       {"role": "assistant", "content": "Book"}]
+
+    def test_repeat_reaches_real_pipeline(self, client):
+        r = client.post("/api/query", json={
+            "question": "повтори", "history": [{"role": "assistant", "content": "PG174"}]})
+        assert r.status_code == 200
+        assert "PG174" in r.text and "event: done" in r.text
+
+    def test_trimmed_question_is_required(self, client):
+        assert client.post("/api/query", json={"question": " \x01\n"}).status_code == 422
 
     def test_cors_headers_for_dev_origin(self, client, monkeypatch):
         monkeypatch.setattr(api_main, "stream_answer", _fake_stream)

@@ -5,12 +5,11 @@ Pipeline:
   2. extract(entities) — author/book/word/year/country/level/etc
   3. build(plan)       — deterministic tool chain
   4. router.execute*   — runs the plan
-  5. renderer          — LLM converts ToolResults into a final answer
+  5. renderer          — supported tables bind directly to tool data
+  6. review            — audit the final text, with an LLM critic for prose
 
-The LLM is only invoked at step 5 (renderer) and as a fallback at step 1
-when WC_PLANNER_LLM_FALLBACK=on. Tool selection is *not* delegated to the
-LLM — that's what removes the Q11-style "narrates plan, never calls tool"
-failure mode.
+Rules handle common questions. The model can resolve missing entities,
+plan compound queries and follow-ups, and explain non-tabular outputs.
 
 Exposes ask() and ask_stream() with the same shapes v1 emits so chat_server
 can route /api/chat/stream?engine=v2 to this module."""
@@ -36,6 +35,8 @@ from scripts.v2.planner import intent as int_mod
 from scripts.v2.planner import plan as plan_mod
 from scripts.v2.planner import router as router_mod
 from scripts.v2._types import ToolResult
+from scripts.v2.evidence_render import render_evidence
+from scripts.v2.render_stream import RenderCancelled, RenderStreamError, read_render
 
 # Register v2 tools (decorator side effects).
 from scripts.v2 import tools as _tools  # noqa: F401
@@ -809,14 +810,16 @@ def _llm_render(question: str, plan: plan_mod.QueryPlan,
     # ships. See _normalize_payload_tool_results docstring for scope.
     summary_payload = _normalize_payload_tool_results(summary_payload)
 
-    # Sprint 22+ alpha5 — Token Budget Layer. Adaptive shrink before
-    # send to Ollama. Replaces alpha4 hard-capped _truncate_for_render
-    # which used magic numbers irrespective of actual ctx pressure.
-    # Budget = ctx - headroom (default 1500 for response). When fits,
-    # zero work. When over, ladder kicks in. When ladder exhausts,
-    # report.fits=False — we log WARN but still attempt (phase-1
-    # transitional; phase-4 will hard-fail).
+    # The system prompt alone can take several thousand tokens. Reserve
+    # space for it, the question, message framing, and the output before
+    # shrinking tool data. The bridge, not this client, adds reasoning
+    # tokens to num_predict. Do not charge for them twice on the wire.
+    system_text = RENDER_PROMPT.format(name=ASSISTANT_NAME)
     budget = TokenBudget(model=model)
+    fixed_input = budget.estimate(system_text) + budget.estimate(question) + 96
+    visible_tokens = min(3072, max(1024, budget.ctx // 6))
+    reasoning_reserve = min(1500, budget.ctx // 10)
+    budget.headroom = fixed_input + visible_tokens + reasoning_reserve
     summary_payload, shrink_report = budget.shrink_to_fit(summary_payload)
     if shrink_report.actions:
         log.info("renderer shrink applied: %s (initial=%d → final=%d, "
@@ -824,14 +827,12 @@ def _llm_render(question: str, plan: plan_mod.QueryPlan,
                  shrink_report.actions, shrink_report.initial_tokens,
                  shrink_report.final_tokens, shrink_report.budget,
                  shrink_report.utilization_pct())
-    if not shrink_report.fits:
-        log.warning("renderer payload STILL over budget after ladder "
-                    "exhausted: %s (estimate=%d, budget=%d)",
-                    shrink_report.actions, shrink_report.final_tokens,
-                    shrink_report.budget)
+    if (not shrink_report.fits
+            or shrink_report.final_tokens + budget.headroom > budget.ctx):
+        raise RenderStreamError("context exhausted")
 
     messages = [
-        {"role": "system", "content": RENDER_PROMPT.format(name=ASSISTANT_NAME)},
+        {"role": "system", "content": system_text},
         {"role": "user", "content": question},
         {"role": "user",
          "content": "Tool data:\n```json\n"
@@ -854,7 +855,8 @@ def _llm_render(question: str, plan: plan_mod.QueryPlan,
         # (typically 8192 for qwen3:14b). With WC_OLLAMA_NUM_CTX set
         # (env or default 16384 in MODEL_CTX_DEFAULTS), we get a
         # bigger window and matching budget.
-        "options": {"temperature": temp, "num_ctx": budget.ctx},
+        "options": {"temperature": temp, "num_ctx": budget.ctx,
+                    "num_predict": visible_tokens},
         "think": False,
     }
     # S-P2b — stream the render so an orphaned generation (client dropped
@@ -867,43 +869,14 @@ def _llm_render(question: str, plan: plan_mod.QueryPlan,
     if cancel_event is None:
         cancel_event = threading.Event()
     payload["stream"] = True
-    parts: list[str] = []
-    last_obj: dict = {}
     resp = requests.post(f"{ollama_host}/api/chat", json=payload,
                          stream=True, timeout=120)
-    try:
-        resp.raise_for_status()
-        for raw in resp.iter_lines():
-            if cancel_event.is_set():
-                resp.close()
-                raise RenderCancelled("client disconnected during render")
-            if not raw:
-                continue
-            try:
-                obj = json.loads(raw)
-            except (ValueError, TypeError):
-                continue
-            last_obj = obj
-            piece = (obj.get("message") or {}).get("content") or ""
-            if piece:
-                parts.append(piece)
-                if on_delta is not None:
-                    try:
-                        on_delta(piece)
-                    except Exception:
-                        # A broken delta consumer must not kill the render:
-                        # the full text is still assembled from `parts`.
-                        log.exception("render on_delta consumer failed")
-                        on_delta = None
-    finally:
-        resp.close()
-    body = last_obj or {}
+    text, body = read_render(resp, cancel_event, on_delta)
     try:
         from scripts.v2.observability import log_llm_latency
         log_llm_latency("renderer", model, budget.ctx, body)
     except Exception:
         pass
-    text = "".join(parts).strip()
     meta = {
         "prompt_tokens": body.get("prompt_eval_count"),
         "eval_tokens":   body.get("eval_count"),
@@ -1084,19 +1057,11 @@ def _dispatch_render(
     cancel_event=None,
     on_delta=None,
 ) -> tuple[str, dict]:
-    """Single render path: `_llm_render` (RENDER_PROMPT + free-form LLM).
-
-    W-6 follow-up (2026-05-24) — guard against the «raw JSON in chat»
-    failure mode (Stan «примеры слова factory» prod): when no tool
-    returned usable rows, short-circuit to `_friendly_render_error`
-    instead of pushing the empty/errored payload through the LLM.
-    qwen3:14b on a bare error envelope frequently dumped the JSON
-    literal back into the answer; the friendly path produces a clean
-    Russian sentence + whatever partial data exists.
-
-    Phase 1 (2026-05-22) — the v5 typed renderer / prose-binder branches
-    (gated WC_V5_RENDERER / WC_V5_PROSE, never on in prod) were deleted.
-    No alternative renderer to dispatch to."""
+    """Use exact tool values when possible. Fall back to prose for open questions."""
+    if results and not _detect_user_uploads(results)[0]:
+        exact = render_evidence(plan, results, question=question)
+        if exact is not None:
+            return exact, {"deterministic": True, "view_type": "evidence"}
     if results and not any(_has_useful_data(r) for r in results):
         # Build a synthetic exception so `_friendly_render_error` can
         # pick a human-readable lead. Prefer the first concrete tool
@@ -1122,12 +1087,53 @@ def _dispatch_render(
     )
 
 
-class RenderCancelled(Exception):
-    """Raised inside _llm_render when cancel_event fires (client dropped
-    the SSE mid-render). Caught quietly in ask_stream — NOT surfaced to
-    the user as an error. Its job is to break the blocking Ollama read
-    and close the socket so the single runner slot frees. (S-P2b)"""
-    pass
+def _render_source(intent, meta):
+    if intent == "introduction":
+        return "static"
+    if meta.get("fallback_reason"):
+        return "fallback"
+    return "evidence" if meta.get("deterministic") else "model"
+
+
+def _review_render(answer, results, intent, host, render_meta):
+    """One audit path for direct and SSE consumers.
+
+    Static help and failures aren't claims about the corpus. Exact tables
+    still pass through the deterministic guards but shouldn't be reviewed
+    against an LLM's lossy, truncated copy of the same evidence.
+    """
+    if intent == "introduction" or render_meta.get("fallback_reason"):
+        return (answer, critic_mod.CriticVerdict.trust(),
+                audit_mod.AuditReport.trust("static or fallback"),
+                critic_mod.OperationClaimReport([]),
+                critic_mod.ClaimedVsShownReport([], []))
+
+    records = [
+        {"tool": r.tool, "ok": r.ok, "data": r.data, "query": r.query,
+         "coverage": {"books_matched": r.coverage.books_matched,
+                      "books_total": r.coverage.books_total},
+         "warnings": [{"code": w.code, "message": w.message} for w in r.warnings],
+         "_view_filter_values": _harvest_view_filter_values(r.view)}
+        for r in results
+    ]
+    answer = sanitizer_mod.strip_service_lines(answer)
+    op = critic_mod.audit_operation_claims(answer, records)
+    answer = critic_mod.suppress_operation_claims(answer, op)
+    shown = critic_mod.audit_claimed_vs_shown(answer)
+    answer = critic_mod.suppress_partial_filter_claims(answer, shown)
+    etym = critic_mod.audit_etymology_claims(answer, records)
+    answer = critic_mod.suppress_etymology_claims(answer, etym)
+    quotes = critic_mod.audit_example_quotes(answer, records)
+    answer = critic_mod.suppress_unsupported_quotes(answer, quotes)
+
+    if render_meta.get("deterministic"):
+        verdict = critic_mod.CriticVerdict.trust()
+    else:
+        verdict = critic_mod.review(answer, records, intent=intent, ollama_host=host)
+        answer = critic_mod.annotate_answer(answer, verdict)
+    report = audit_mod.audit_numbers(answer, records, intent=intent)
+    answer = audit_mod.repair_with_audit(answer, report)
+    return answer, verdict, report, op, shown
 
 
 class _ToolPipelineEmpty(Exception):
@@ -1198,7 +1204,8 @@ def ask(
     # When flag is off, the rules path continues exactly as before.
     v4_followup_used = False
     v4_followup_report = None
-    if history and history_mod._looks_like_followup(question):
+    if (history and history_mod._looks_like_followup(question)
+            and not history_mod._reading_correction(question, history)):
         try:
             from scripts.v2.planner import llm_planner as _llmp
         except ImportError:
@@ -1541,74 +1548,11 @@ def ask(
             # GPU dropped). Build a user-friendly message that says
             # WHAT happened + the partial tool results so the user
             # gets value even when Ollama is unhealthy.
+            render_meta = {"fallback_reason": type(e).__name__}
             answer = _friendly_render_error(e, rr.results)
 
-    # ---- Sprint 6.1: critic pass ----
-    # Verify the rendered answer against tool_results. Only annotates when
-    # the critic flagged something; silent on a clean answer.
-    critic_summary_records = [
-        {"tool": r.tool, "ok": r.ok, "data": r.data,
-         # E17 (2026-05-22) — include r.query so numeric_audit treats
-         # filter values (min_corpus_count=200, top=30, etc) as legitimate
-         # numbers. Stan «Dorian Gray ADJ» bug: empty_state said «при
-         # min_corpus_count=200» and audit flagged 200 as «not in data»
-         # because query field was hidden in the harvest path.
-         "query": r.query,
-         "coverage": {"books_matched": r.coverage.books_matched,
-                      "books_total": r.coverage.books_total},
-         "warnings": [{"code": w.code, "message": w.message} for w in r.warnings],
-         # E17 — view-side filter values rendered by template_executor's
-         # empty_state block («Применённые фильтры: min_corpus_count=200»)
-         # also need to count as «in data».
-         "_view_filter_values": _harvest_view_filter_values(r.view),
-        }
-        for r in rr.results
-    ]
-    # B115 (R-27 WP3) — deterministic scrub of render-service
-    # instructions the LLM may have parroted («requested top=30 …
-    # renderer must say 27», «ACTUAL COUNT…»). Runs BEFORE the guards
-    # so they audit the user-visible body.
-    answer = sanitizer_mod.strip_service_lines(answer)
-    # WP2b (R-27, 2026-06-10) — claimed-operation guard BEFORE the LLM
-    # critic: a filter claim no tool performed (af384edfae2d: «после
-    # фильтрации имён собственных…» when only pos_filter was passed) is
-    # excised deterministically, so the critic reviews the honest body.
-    op_report = critic_mod.audit_operation_claims(
-        answer, critic_summary_records)
-    answer = critic_mod.suppress_operation_claims(answer, op_report)
-    # R-27 WP3 — claimed-vs-shown: a name-filter claim that survived the
-    # evidence check above may still be contradicted by the names
-    # actually visible in the answer's tables («правда, что фильтровали
-    # — ложь, что отфильтровали»). Pure detector pass, no LLM.
-    cvs_report = critic_mod.audit_claimed_vs_shown(answer)
-    answer = critic_mod.suppress_partial_filter_claims(answer, cvs_report)
-    # R-28 B114 — «честный учебный контент»: этимология без
-    # word_etymology-опоры и сочинённые примеры-цитаты вырезаются ДО
-    # LLM-критика (suppress, не warn). enrich_word — FIXTURE_EXEMPT
-    # LLM-генерация; фабрикация входила через ДАННЫЕ инструмента, и
-    # evidence-модель WP2b её пропускала.
-    etym_report = critic_mod.audit_etymology_claims(
-        answer, critic_summary_records)
-    answer = critic_mod.suppress_etymology_claims(answer, etym_report)
-    quote_report = critic_mod.audit_example_quotes(
-        answer, critic_summary_records)
-    answer = critic_mod.suppress_unsupported_quotes(answer, quote_report)
-
-    verdict = critic_mod.review(
-        answer, critic_summary_records, intent=intent.label,
-        ollama_host=ollama_host,
-    )
-    answer = critic_mod.annotate_answer(answer, verdict)
-
-    # Sprint 16 Phase D — programmatic numeric audit. Runs after the
-    # critic LLM pass so its footer attaches to the same answer body.
-    # WP2b — repair-or-suppress (was warn-only annotate): fabricated
-    # counts are substituted with the known truth, unbacked numbers are
-    # excised; un-repairable items keep the old 📊 warn footer.
-    audit_report = audit_mod.audit_numbers(
-        answer, critic_summary_records, intent=intent.label,
-    )
-    answer = audit_mod.repair_with_audit(answer, audit_report)
+    answer, verdict, audit_report, op_report, cvs_report = _review_render(
+        answer, rr.results, intent.label, ollama_host, render_meta)
 
     tool_calls = [
         {"name": r.tool, "args": r.query,
@@ -1628,7 +1572,10 @@ def ask(
             for r in rr.results
         ],
         "total_elapsed_ms": elapsed_ms,
-        "critic_verified": verdict.verified,
+        "critic_verified": verdict.public_verified,
+        "critic_status": verdict.status,
+        "render_source": _render_source(intent.label, render_meta),
+        "render_failure": render_meta.get("fallback_reason"),
         "critic_unsupported_n": len(verdict.unsupported_claims),
         "numeric_audit_mismatches": len(audit_report.mismatches),
         # WP2b (R-27) — how many claimed-but-not-performed operation
@@ -1675,10 +1622,11 @@ def ask(
         "tool_calls": tool_calls,
         "iterations": len(rr.results),
         "critic": {
-            "verified": verdict.verified,
+            "verified": verdict.public_verified, "status": verdict.status,
+            "source": _render_source(intent.label, render_meta),
             "issues_flagged": verdict.has_issues(),
             "unsupported_claims_n": len(verdict.unsupported_claims),
-            "summary": verdict.summary,
+            "summary": verdict.public_summary,
         },
         "model": model,
         "elapsed_sec": round(elapsed_ms / 1000, 2),
@@ -1741,7 +1689,8 @@ def ask_stream(
     # only difference is event emission order.
     v4_followup_used = False
     v4_followup_report = None
-    if history and history_mod._looks_like_followup(question):
+    if (history and history_mod._looks_like_followup(question)
+            and not history_mod._reading_correction(question, history)):
         try:
             from scripts.v2.planner import llm_planner as _llmp
         except ImportError:
@@ -2152,6 +2101,7 @@ def ask_stream(
         except Exception as e:
             # Sprint 21 B104 — soft network-error fix in streaming path.
             log.exception("renderer LLM failed (stream)")
+            render_meta = {"fallback_reason": type(e).__name__}
             answer = _friendly_render_error(e, results)
             # Also yield a structured error event so the UI can render a
             # banner instead of just an in-message error. Client sees this
@@ -2164,53 +2114,8 @@ def ask_stream(
     if cancel_event.is_set():
         return
 
-    # Critic pass — same logic as ask() above. We emit the verdict as its
-    # own SSE event so the UI can show a confidence badge before the final
-    # text lands.
-    critic_records = [
-        {"tool": r.tool, "ok": r.ok, "data": r.data,
-         # B116 (R-27 WP3) — parity with ask(): the stream path never
-         # passed `query` + `_view_filter_values`, so numbers the
-         # renderer echoed from request args / view filters (E17 class)
-         # were «not in data» ONLY on the web-UI path — a stream-only
-         # false-positive source for the numeric repair.
-         "query": r.query,
-         "coverage": {"books_matched": r.coverage.books_matched,
-                      "books_total": r.coverage.books_total},
-         "warnings": [{"code": w.code, "message": w.message} for w in r.warnings],
-         "_view_filter_values": _harvest_view_filter_values(r.view),
-        }
-        for r in results
-    ]
-    # B115 (R-27 WP3) — scrub parroted render-service instructions from
-    # the final body (the streamed deltas were scrubbed in flight above).
-    answer = sanitizer_mod.strip_service_lines(answer)
-    # WP2b (R-27) — claimed-operation guard, mirrors ask(). The final
-    # `answer` event replaces the streamed tokens client-side (done is
-    # the source of truth per docs/webapp.md), so suppression here is
-    # consistent with the existing critic/audit annotate behaviour.
-    op_report = critic_mod.audit_operation_claims(answer, critic_records)
-    answer = critic_mod.suppress_operation_claims(answer, op_report)
-    # R-27 WP3 — claimed-vs-shown guard, mirrors ask().
-    cvs_report = critic_mod.audit_claimed_vs_shown(answer)
-    answer = critic_mod.suppress_partial_filter_claims(answer, cvs_report)
-    # R-28 B114 — honest-learning guards, mirror ask(): этимология без
-    # word_etymology-опоры + сочинённые примеры-цитаты → suppress.
-    etym_report = critic_mod.audit_etymology_claims(answer, critic_records)
-    answer = critic_mod.suppress_etymology_claims(answer, etym_report)
-    quote_report = critic_mod.audit_example_quotes(answer, critic_records)
-    answer = critic_mod.suppress_unsupported_quotes(answer, quote_report)
-
-    verdict = critic_mod.review(answer, critic_records,
-                                intent=intent.label, ollama_host=ollama_host)
-    answer = critic_mod.annotate_answer(answer, verdict)
-
-    # Sprint 16 Phase D — numeric audit (programmatic; no LLM call).
-    # WP2b — repair-or-suppress instead of warn-only annotate.
-    audit_report = audit_mod.audit_numbers(
-        answer, critic_records, intent=intent.label,
-    )
-    answer = audit_mod.repair_with_audit(answer, audit_report)
+    answer, verdict, audit_report, op_report, cvs_report = _review_render(
+        answer, results, intent.label, ollama_host, render_meta)
 
     # Sprint 17 fix: mirror ask()'s success-path log_request so the
     # status dashboard sees stream queries (was previously stream-blind).
@@ -2226,7 +2131,10 @@ def ask_stream(
             for r in results
         ],
         "total_elapsed_ms": elapsed_ms,
-        "critic_verified": verdict.verified,
+        "critic_verified": verdict.public_verified,
+        "critic_status": verdict.status,
+        "render_source": _render_source(intent.label, render_meta),
+        "render_failure": render_meta.get("fallback_reason"),
         "critic_unsupported_n": len(verdict.unsupported_claims),
         "numeric_audit_mismatches": len(audit_report.mismatches),
         # WP2b (R-27) — suppressed claimed-operation count (stream path).
@@ -2262,11 +2170,12 @@ def ask_stream(
     })
 
     yield {"event": "critic",
-           "verified": verdict.verified,
+           "verified": verdict.public_verified, "status": verdict.status,
+           "source": _render_source(intent.label, render_meta),
            "issues_flagged": verdict.has_issues(),
            "unsupported_claims_n": len(verdict.unsupported_claims),
            "numeric_audit_mismatches": len(audit_report.mismatches),
-           "summary": verdict.summary}
+           "summary": verdict.public_summary}
     yield {"event": "answer", "text": answer}
     yield {"event": "done", "tool_calls":
            [{"name": r.tool, "args": r.query, "ok": r.ok,
@@ -2320,6 +2229,10 @@ def _short_render_error_message(err: Exception) -> str:
                 "возможно, слово/автор не нашлись в корпусе, либо "
                 "сервис поиска не отозвался. Попробуй переформулировать "
                 "или сузить запрос.")
+    if isinstance(err, RenderStreamError):
+        if str(err) == "context exhausted":
+            return "Для этого объёма данных не хватает контекста. Уточни запрос."
+        return "Модель не вернула полный ответ. Попробуй сократить выборку."
     # Specific friendly variants
     msg = str(err).lower()
     if "timeout" in msg or "timed out" in msg or "readtimeout" in msg:

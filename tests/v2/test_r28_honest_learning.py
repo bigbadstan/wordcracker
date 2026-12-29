@@ -67,7 +67,7 @@ def _v1_enrich_shape(word: str, **overrides) -> dict:
 
 def _call_enrich(word: str, **overrides):
     from scripts.v2.tools.learning.enrich import enrich_word
-    with mock.patch("scripts.learning_tools.enrich_word",
+    with mock.patch("scripts.v2.word_annotations.enrich_word",
                     return_value=_v1_enrich_shape(word, **overrides)):
         return enrich_word(word=word)
 

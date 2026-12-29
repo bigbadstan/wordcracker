@@ -21,8 +21,8 @@ highest-value targets — those are what produced the v1.0e hallucination
 bug ("PG1327 = Crime and Punishment").
 
 Cost: ~3-5 s extra per query, gated on env WC_CRITIC=on (default on for v2).
-Failures (network / JSON parse) fall through silently — the un-critiqued
-answer still ships.
+Transport or validation failures leave the answer intact and publish an
+unavailable verdict, distinct from a successful verification.
 """
 from __future__ import annotations
 
@@ -31,8 +31,11 @@ import logging
 import os
 import re
 from dataclasses import dataclass
+from typing import Literal
 
 import requests
+
+from scripts.v2.llm_response import final_text, json_object
 
 log = logging.getLogger("wordcracker.v2.critic")
 
@@ -84,12 +87,30 @@ class CriticVerdict:
     # actually call the LLM (trust / skip paths).
     prompt_tokens: int | None = None
     eval_tokens: int | None = None
+    # Legacy 'verified' doubles as a pass-through flag for annotate_answer.
+    # Only a completed evaluation can publish a positive or negative verdict.
+    status: Literal["checked", "skipped", "unavailable", "inconclusive"] = "checked"
+
+    @property
+    def public_verified(self) -> bool | None:
+        return self.verified if self.status == "checked" else None
+
+    @property
+    def public_summary(self) -> str:
+        if self.status == "unavailable":
+            return "Проверка ответа недоступна."
+        if self.status == "skipped":
+            return "Дополнительная проверка не проводилась."
+        if self.status == "inconclusive":
+            return "Проверка не дала однозначного результата."
+        return self.summary
 
     @classmethod
-    def trust(cls) -> "CriticVerdict":
+    def trust(cls, *, unavailable: bool = False) -> "CriticVerdict":
         """Pass-through verdict — use when critic is disabled or skipped."""
         return cls(verified=True, unsupported_claims=[],
-                   missing_caveats=[], summary="(critic disabled)")
+                   missing_caveats=[], summary="(critic disabled)",
+                   status="unavailable" if unavailable else "skipped")
 
     def has_issues(self) -> bool:
         return bool(self.unsupported_claims) or bool(self.missing_caveats)
@@ -284,6 +305,17 @@ _INTENT_SKIP_CRITIC = {
 }
 
 
+def _valid_verdict(obj: object) -> bool:
+    if not isinstance(obj, dict) or not isinstance(obj.get("verified"), bool):
+        return False
+    for key in ("unsupported_claims", "missing_caveats"):
+        items = obj.get(key)
+        if not isinstance(items, list) or not all(
+                isinstance(item, str) and item.strip() for item in items):
+            return False
+    return isinstance(obj.get("summary", ""), str)
+
+
 def review(answer: str, tool_results_summary: list[dict], *,
            intent: str = "unknown",
            model: str = CRITIC_MODEL,
@@ -307,6 +339,7 @@ def review(answer: str, tool_results_summary: list[dict], *,
     if intent in _INTENT_SKIP_CRITIC:
         return CriticVerdict(
             verified=True, unsupported_claims=[], missing_caveats=[],
+            status="skipped",
             summary=f"(critic skipped for table intent: {intent})",
         )
 
@@ -352,38 +385,34 @@ def review(answer: str, tool_results_summary: list[dict], *,
         resp = requests.post(f"{host}/api/chat", json=body,
                              timeout=CRITIC_TIMEOUT_S)
         resp.raise_for_status()
-    except requests.exceptions.RequestException as e:
+        body = resp.json()
+        if not isinstance(body, dict):
+            raise ValueError("invalid critic envelope")
+    except (requests.exceptions.RequestException, ValueError, RecursionError) as e:
         log.warning("critic call failed: %s", e)
-        return CriticVerdict.trust()
+        return CriticVerdict.trust(unavailable=True)
 
-    body = resp.json() or {}
     try:
         from scripts.v2.observability import log_llm_latency
         log_llm_latency("critic", model, budget.ctx, body)
     except Exception:
         pass
-    content = (body.get("message") or {}).get("content", "")
+    content = final_text(body)
     # Sprint 17 — surface Ollama prompt/eval token counts for the admin
     # dashboard. Even when the verdict parses as trust, we keep the
     # tokens (the call still cost VRAM + time).
     critic_prompt_tokens = body.get("prompt_eval_count")
     critic_eval_tokens = body.get("eval_count")
-    if not content.strip():
-        v = CriticVerdict.trust()
-        v.prompt_tokens = critic_prompt_tokens
-        v.eval_tokens = critic_eval_tokens
-        return v
-    try:
-        parsed = json.loads(content)
-    except json.JSONDecodeError as e:
-        log.warning("critic JSON parse failed: %s; raw=%r", e, content[:200])
-        v = CriticVerdict.trust()
+    parsed = json_object(content)
+    if not _valid_verdict(parsed):
+        log.warning("critic response incomplete or invalid")
+        v = CriticVerdict.trust(unavailable=True)
         v.prompt_tokens = critic_prompt_tokens
         v.eval_tokens = critic_eval_tokens
         return v
 
-    unsupported = list(parsed.get("unsupported_claims") or [])
-    caveats = list(parsed.get("missing_caveats") or [])
+    unsupported = parsed["unsupported_claims"]
+    caveats = parsed["missing_caveats"]
     # B119 (R-28) — deterministic evidence check against the FULL
     # records before any flag reaches the user: a claim naming an
     # entity that IS in tool data is a critic false-positive («волки-
@@ -409,13 +438,14 @@ def review(answer: str, tool_results_summary: list[dict], *,
                  len(unsupported), payload_for_critic.get("intent"))
         return CriticVerdict(
             verified=True, unsupported_claims=[], missing_caveats=caveats,
+            status="inconclusive",
             summary=(f"({len(unsupported)} weak flags suppressed — "
                      f"answer renders a table; treat numbers as data echo)"),
             raw_text=content[:500],
             prompt_tokens=critic_prompt_tokens,
             eval_tokens=critic_eval_tokens,
         )
-    verified = bool(parsed.get("verified", True))
+    verified = parsed["verified"] and not unsupported
     if evidence_suppressed and not unsupported:
         # B119 — the LLM's «false» was carried by claims that didn't
         # survive the evidence check; don't ship a red badge with zero
@@ -742,6 +772,14 @@ _ETYM_ABSENCE_RE = re.compile(
     re.IGNORECASE | re.UNICODE,
 )
 
+# Descriptions in the service's capability list name a feature or its
+# source. Keep the exception local to the mention, never the whole answer.
+_ETYM_CAPABILITY_RE = re.compile(
+    r"(?:этимология\s+через\s+Wiktionary(?=[.!?…\n]|$)"
+    r"|(?<=эмоции/)этимологию\s+в\s+конкретных\s+книгах)",
+    re.IGNORECASE,
+)
+
 # Tool-опора этимологии: только Wiktionary-backed инструменты.
 # enrich_word сюда НЕ входит — его этимология была LLM-генерацией и
 # стирается на враппере (scripts/v2/tools/learning/enrich.py).
@@ -809,11 +847,17 @@ def audit_etymology_claims(answer: str,
         return rep
     if _records_carry_etymology_evidence(tool_records):
         return rep
-    for m in matches[:5]:
+    for m in matches:
+        if _ETYM_CAPABILITY_RE.match(answer, m.start()):
+            continue
         sentence = _sentence_around(answer, m.start(), m.end())
         if _ETYM_ABSENCE_RE.search(sentence):
             continue  # честная констатация отсутствия
-        rep.claims.append(m.group(0).strip())
+        # A bare keyword can occur earlier in a legitimate capabilities
+        # line. Excise the actual offending sentence, once per occurrence.
+        rep.claims.append(sentence.strip())
+        if len(rep.claims) >= 5:
+            break
     return rep
 
 

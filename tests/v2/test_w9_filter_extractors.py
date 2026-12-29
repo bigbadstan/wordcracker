@@ -272,10 +272,10 @@ class FilterReachesToolOrIsDisclosed(unittest.TestCase):
                          msg="render_notes drift between runs — disclosure unstable")
 
     def test_country_filter_disclosed_in_book_recommendation(self):
-        # «британскую классику» — country=GB extracts, but
-        # top_books_by_downloads has no country arg. Must disclose.
+        # The requested filter is applied; incomplete coverage is disclosed.
         e = extract("посоветуй британскую классику A2")
         plan = _plan_book_recommendation(e)
+        self.assertEqual(plan.steps[0].args["country"], "GB")
         joined = " ".join(plan.render_notes).lower()
         self.assertIn("gb", joined,
                       msg="country=GB silently dropped, no disclosure")

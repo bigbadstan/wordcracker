@@ -53,7 +53,7 @@ def stream_answer(question: str, data_only: bool = False,
     answer_md = ""
     streamed_tokens = False
     saw_error = False
-    last_tool_ok = True
+    tool_failed = False
     budget_exceeded = False
     done_emitted = False
 
@@ -71,7 +71,7 @@ def stream_answer(question: str, data_only: bool = False,
     def _stop_reason() -> str:
         if budget_exceeded:
             return "max_iterations"
-        if saw_error or not last_tool_ok:
+        if saw_error or tool_failed:
             return "tool_error"
         return "complete"
 
@@ -103,7 +103,7 @@ def stream_answer(question: str, data_only: bool = False,
                 name = ev.get("name")
                 ok = bool(ev.get("ok"))
                 elapsed = round((ev.get("ms") or 0) / 1000.0, 3)
-                last_tool_ok = ok
+                tool_failed |= not ok
                 for entry in reversed(tool_trace):
                     if entry["name"] == name and entry["elapsed"] is None:
                         entry["elapsed"] = elapsed
@@ -131,6 +131,7 @@ def stream_answer(question: str, data_only: bool = False,
             elif kind == "done":
                 done_emitted = True
                 yield _ev("done", _envelope(_stop_reason()))
+                return
             elif kind == "budget_exceeded":
                 budget_exceeded = True
                 yield _ev("trace", {"kind": kind,
@@ -146,7 +147,11 @@ def stream_answer(question: str, data_only: bool = False,
         if not done_emitted:
             # ask_stream returned without a done event (e.g. cancel mid-
             # pipeline). Keep the contract: the stream ends with done.
-            yield _ev("done", _envelope(_stop_reason()))
+            # A truncated pipeline may have streamed unreviewed fragments.
+            # Keep structured tables, never mark those fragments complete.
+            answer_md = ""
+            yield _ev("error", {"message": "Ответ прерван.", "kind": "pipeline"})
+            yield _ev("done", _envelope("tool_error"))
     except GeneratorExit:
         # Client disconnected — abort the in-flight Ollama generation
         # (lands within ~1 token, see plan.md §3.4) and let the inner
@@ -154,9 +159,10 @@ def stream_answer(question: str, data_only: bool = False,
         cancel_event.set()
         inner.close()
         raise
-    except Exception as e:
+    except Exception:
         log.exception("stream_answer: pipeline failed")
+        answer_md = ""
         saw_error = True
-        yield _ev("error", {"message": f"{type(e).__name__}: {e}",
+        yield _ev("error", {"message": "Не удалось завершить запрос.",
                             "kind": "pipeline"})
         yield _ev("done", _envelope("tool_error"))

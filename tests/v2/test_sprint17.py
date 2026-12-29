@@ -445,7 +445,7 @@ class TokenObservability(unittest.TestCase):
         from scripts.v2.planner.entities import Entities
         import json as _json
         _body = {
-            "message": {"content": "the answer"},
+            "message": {"content": "the answer"}, "done": True,
             "prompt_eval_count": 4096,
             "eval_count": 128,
             "total_duration": 3_500_000_000,

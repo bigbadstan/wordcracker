@@ -161,12 +161,10 @@ class TopAuthorsBooksDisambiguation(unittest.TestCase):
         self.assertEqual(p.steps[0].tool, "top_books_by_downloads")
 
     def test_country_books_routes_to_books_with_disclosure(self):
-        """«самые популярные британские книги» → books list; the country
-        filter top_books_by_downloads can't honor is DISCLOSED (W-9
-        invariant via the _plan_book_recommendation delegate), not
-        silently swapped for a table of authors."""
+        """Filter by author origin and disclose incomplete geo coverage."""
         p = self._plan("самые популярные британские книги")
-        self.assertEqual(p.steps[0].tool, "top_books_by_downloads")
+        self.assertEqual(p.steps[0].tool, "top_books_by_country")
+        self.assertEqual(p.steps[0].args["country"], "GB")
         self.assertTrue(any("стран" in n.lower()
                             for n in (p.render_notes or [])),
                         p.render_notes)

@@ -1,4 +1,4 @@
-"""v2 top_books_by_downloads + top_books_by_recency + book_emotion_profile."""
+"""Book rankings and emotion profiles."""
 from __future__ import annotations
 
 import sys
@@ -14,6 +14,64 @@ from scripts.v2.contracts import v1_contract
 from scripts.v2.contracts.schemas import (
     V1TopBooksByDownloads, V1TopBooksByRecency, V1BookEmotionProfile,
 )
+
+
+@tool(
+    name="top_books_by_country",
+    category="books",
+    description="Книги по скачиваниям с фильтром страны автора (ISO-2) и языка текста.",
+    input_schema={
+        "type": "object",
+        "properties": {
+            "country": {"type": "string", "description": "ISO-2, e.g. GB or US"},
+            "top": {"type": "integer", "minimum": 1, "maximum": 100},
+            "lang": {"type": "string", "description": "default en"},
+            "author_regex": {"type": "string"},
+        },
+        "required": ["country"],
+    },
+    requires=[], cost="cheap", cacheable=False,
+)
+def top_books_by_country(country: str, top: int = 20, lang: str = "en",
+                         author_regex: str | None = None) -> ToolResult:
+    """Filter *before* taking the pool. Never fall back to the global list.
+
+    Use the existing corpus selector, whose geo index is refreshed by mtime.
+    The row format matches top_books_by_downloads for pg_id@rank injection.
+    """
+    import pandas as pd
+    from scripts.rag_tools import _authors_geo_df, _select_books
+
+    name = "top_books_by_country"
+    cc = country.strip().upper() if isinstance(country, str) else ""
+    query = {"country": cc, "lang": lang, "top": top, "author_regex": author_regex}
+    if (len(cc) != 2 or not cc.isascii() or not cc.isalpha()
+            or type(top) is not int or not 1 <= top <= 100):
+        return ToolResult.fail(name, "invalid_args",
+                               "Нужны код страны ISO-2 и число книг от 1 до 100.",
+                               query=query)
+    geo = _authors_geo_df()
+    if geo is None or not geo["country_code"].eq(cc).any():
+        return ToolResult.fail(name, "not_found",
+                               f"Нет данных о привязке авторов к стране {cc}.",
+                               query=query)
+    books = _select_books(author_regex or ".*", lang=lang, country=cc).copy()
+    books["downloads"] = pd.to_numeric(books["downloads"], errors="coerce").fillna(0)
+    ranked = books.sort_values(["downloads", "id"], ascending=[False, True]).head(top)
+    rows = [
+        {"id": row.id, "title": row.title, "author": row.author,
+         "downloads": int(row.downloads)}
+        for row in ranked.fillna({"title": ""}).itertuples(index=False)
+    ]
+    result = ToolResult.success(
+        tool=name, query=query,
+        data={"top_n": top, "lang": lang, "country": cc,
+              "author_regex": author_regex, "top": rows},
+        coverage=Coverage(books_matched=len(rows), books_total=len(books)),
+    )
+    _attach_top_books_view(result, rows, metric="downloads", top=top,
+                           author_regex=author_regex)
+    return result
 
 
 @tool(

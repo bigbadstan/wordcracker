@@ -19,6 +19,10 @@ import re
 from dataclasses import dataclass
 from typing import Pattern
 
+from scripts.v2.patterns.registry import (
+    BOOK_POPULARITY_RE, BOOK_SIGNATURE_POS_RE, READING_LEVEL_RE, WORD_TREND_RE,
+)
+
 
 INTENTS = frozenset({
     "introduction",
@@ -835,6 +839,7 @@ RULES: list[tuple[Pattern[str], str, float]] = [
          r"\?|$)"), "book_lookup", 0.78),
 
     # ===== top_authors_books =====
+    (BOOK_POPULARITY_RE, "top_authors_books", 0.93),
     # NB (2026-06-11): this label covers BOTH «топ авторов» and plural
     # «самые популярные книги / топ книг» (plural must not leak into the
     # singular book_extremum, see W-11 note above). The books-vs-authors
@@ -1051,6 +1056,7 @@ RULES: list[tuple[Pattern[str], str, float]] = [
          r"(прилаг\w*|глагол\w*|сущ\w*|слов\w*|word)"), "author_vocab", 0.8),
 
     # ===== book_vocab =====
+    (BOOK_SIGNATURE_POS_RE, "book_vocab", 0.92),
     (_re(r"в\s+книге\s+«[^»]+».{0,30}(чаще|часто|использу\w*|необычн\w*|характерн\w*)"),
      "book_vocab", 0.9),
     (_re(r"в\s+книге\s+.{1,40}\bиспользуются\s+намного\s+чаще"), "book_vocab", 0.9),
@@ -1238,6 +1244,7 @@ RULES: list[tuple[Pattern[str], str, float]] = [
     (_re(r"в\s+мрачн\w+\s+или\s+тревожн\w+\s+контекст"), "word_emotion", 0.95),
 
     # ===== word_timeline =====
+    (WORD_TREND_RE, "word_timeline", 0.94),
     (_re(r"вышл\w+\s+из\s+употреблени\w*|"
          r"вышедш\w+\s+из\s+употреблени\w*|"
          r"исчезл\w*|исчезают|исчезающ\w*|"
@@ -1406,6 +1413,7 @@ RULES: list[tuple[Pattern[str], str, float]] = [
     (_re(r"\bслов\w*\b.{0,50}\bс\s+перевод\w*"), "learning", 0.92),
 
     # ===== learning_books (R-27 WP1 / B106) =====
+    (READING_LEVEL_RE, "learning_books", 0.95),
     # Прод /feedback 01.06 + 10.06 (уже на 2.6.47): «какие книги
     # почитать, если у меня уровень B2» падало в learning 0.7 (голое
     # `(b1|b2|c1|c2)` правило) → _plan_learning unscoped clarify →

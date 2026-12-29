@@ -178,3 +178,21 @@ class TestDoneInvariant:
         out, _ = _run(monkeypatch, events)
         assert out[0] == {"event": "trace",
                           "data": {"kind": "brand_new_thing", "payload": 1}}
+
+
+def test_error_is_not_masked_by_a_later_success(monkeypatch):
+    out, _ = _run(monkeypatch, [
+        {"event": "tool_result", "name": "a", "ok": False},
+        {"event": "tool_result", "name": "b", "ok": True},
+        {"event": "answer", "text": "Partial result"},
+        {"event": "done"}, {"event": "done"},
+    ])
+    assert [e["event"] for e in out].count("done") == 1
+    assert out[-1]["data"]["stop_reason"] == "tool_error"
+
+
+def test_no_success_or_partial_answer_on_eof(monkeypatch):
+    out, _ = _run(monkeypatch, [{"event": "render_token", "delta": "unfinished"}])
+    assert [e["event"] for e in out][-2:] == ["error", "done"]
+    assert out[-1]["data"]["stop_reason"] == "tool_error"
+    assert not out[-1]["data"]["answer_md"]

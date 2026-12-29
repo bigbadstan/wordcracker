@@ -16,6 +16,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
+from scripts.v2.patterns.registry import (
+    BOOK_COUNT_RE, EXPLICIT_TEXT_LANGUAGE_RE, LANGUAGE_ONLY_RE,
+)
+
 
 # Canonical author aliases — TWO layers (Sprint 16 / v3.0):
 #
@@ -517,13 +521,12 @@ KNOWN_BOOKS: dict[str, tuple[str, str]] = {
 
 
 COUNTRY_ALIASES: dict[str, str] = {
-    # Sprint 19+ — added «английск» (Stan «английских авторов XIX века»
-    # caught no country signal because only «английский» = «English (lang)»
-    # was in the dict, not «английский (Brit. nation)»). Both senses map
-    # to GB in our corpus context (English-language ≈ British in SPGC).
+    # «английские авторы» denotes origin. Language-only phrases are
+    # removed in _find_country before consulting these legacy aliases.
     "британск": "GB", "british": "GB", "англия": "GB", "english": "GB",
     "uk": "GB", "брит": "GB", "английск": "GB",
     "американск": "US", "american": "US", "американ": "US", "usa": "US", "ame": "US", "amer": "US",
+    "сша": "US",
     "русск": "RU", "russian": "RU", "russia": "RU",
     "французск": "FR", "french": "FR", "франция": "FR",
     "немецк": "DE", "german": "DE", "germany": "DE",
@@ -611,6 +614,7 @@ class Entities:
     # Carolyn. Asking is the honest answer.
     author_clarify_candidates: list[dict] = field(default_factory=list)
     raw_misc: dict = field(default_factory=dict)
+    cefr: str | None = None  # retain B1 vs B2 across reading refinements
 
 
 # ---------- author extraction ----------
@@ -1285,7 +1289,7 @@ def _find_country(text: str) -> str | None:
     Cyrillic stems (русск, немецк, ...) still substring-match because they
     cover natural Russian morphology (немецк-ий/-ого/-ому/-ом/-их/-ие).
     """
-    s = text.lower()
+    s = LANGUAGE_ONLY_RE.sub(" ", EXPLICIT_TEXT_LANGUAGE_RE.sub(" ", text)).lower()
     for k, v in COUNTRY_ALIASES.items():
         # Cyrillic / non-ASCII stem → keep substring match (covers Russian
         # declensions: русск-ий, русск-ого, etc.)
@@ -1412,6 +1416,9 @@ _NUMERAL_WORDS: dict[str, int] = {
     "thousand": 1000,
 }
 
+_BOOK_COUNTS = {"две": 2, "три": 3, "четыре": 4, "пять": 5, "шесть": 6,
+                "семь": 7, "восемь": 8, "девять": 9, "десять": 10}
+
 # Word-boundary regex for the numeral-word path. Longest-first so
 # «two hundred» wins over «two» alone. Allows one optional adjective
 # between numeral and noun («сто любимых слов», «fifty favorite words»).
@@ -1441,6 +1448,10 @@ def _find_top_n(text: str) -> int | None:
                     return min(max(n, 1), 1000)
                 except ValueError:
                     continue
+    books = BOOK_COUNT_RE.search(text)
+    if books:
+        count = books.group(1).lower()
+        return int(count) if count.isdigit() else _BOOK_COUNTS[count]
     m2 = _NUMERAL_WORD_RE.search(text)
     if m2:
         key = m2.group(1).lower()
@@ -1701,6 +1712,7 @@ def extract(text: str) -> Entities:
             except Exception:
                 author_clarify_candidates = []
 
+    cefr_match = _LEVEL_RE.search(text)
     return Entities(
         author_regex=primary_regex_override or primary_author[1],
         author_label=primary_author[0],
@@ -1710,6 +1722,7 @@ def extract(text: str) -> Entities:
         year_from=year_from,
         year_to=year_to,
         country=_find_country(text),
+        cefr=cefr_match.group(1).upper() if cefr_match else None,
         level=_find_level(text),
         emotion=_find_emotion(text),
         etymology_family=_find_etymology(text),
@@ -1795,6 +1808,10 @@ def _find_lang_hint(text: str) -> str | None:
     """
     if not text:
         return None
+    # An explicit language beats the nationality of an author mentioned first.
+    explicit = EXPLICIT_TEXT_LANGUAGE_RE.search(text)
+    if explicit:
+        return explicit.lastgroup
     for pat, lang in _LANG_HINT_PATTERNS:
         if pat.search(text):
             return lang

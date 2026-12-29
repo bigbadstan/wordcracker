@@ -116,7 +116,7 @@ class TestEnrichWordEtymologyKey(unittest.TestCase):
             "primary_family": "arabic",
             "family_chain": ["middle_english", "old_french", "arabic"],
         }
-        with mock.patch("scripts.learning_tools.enrich_word",
+        with mock.patch("scripts.v2.word_annotations.enrich_word",
                          return_value=v1_real_shape):
             r = enrich_word(word="amber")
         self.assertTrue(r.ok)

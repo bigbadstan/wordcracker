@@ -43,7 +43,7 @@ during alpha rollout. When OFF, the existing clarify path is unchanged.
 """
 from __future__ import annotations
 
-import json
+from copy import deepcopy
 import logging
 import os
 import threading
@@ -53,6 +53,7 @@ from typing import Any, Optional
 
 import requests
 
+from scripts.v2.llm_response import final_text, json_object, prompt_key
 from scripts.v2.planner import plan_spec
 from scripts.v2.planner.plan_spec import (
     PlanSpec,
@@ -91,10 +92,6 @@ LLM_PLANNER_NUM_PREDICT = int(os.environ.get("WC_LLM_PLANNER_NUM_PREDICT", "1200
 _CACHE: "OrderedDict[str, PlanSpec]" = OrderedDict()
 _CACHE_MAX = 128
 _LOCK = threading.Lock()
-
-
-def _cache_key(text: str, history_tail: str = "") -> str:
-    return (text.strip().lower()[:300] + "||" + history_tail.strip().lower()[:200])
 
 
 # ---------- system prompt ----------
@@ -186,27 +183,19 @@ def plan_query(text: str, *,
     prior_assistant = ""
     if history:
         for msg in reversed(history):
-            role = msg.get("role") if isinstance(msg, dict) else None
+            if not isinstance(msg, dict) or not isinstance(msg.get("content"), str):
+                continue
+            role = msg.get("role")
             if role == "assistant" and not prior_assistant:
-                content = (msg.get("content") or "").strip()
+                content = msg["content"].strip()
                 if content:
                     prior_assistant = _summarize_assistant_for_planner(content)
             if role == "user" and not prior_user:
-                cand = (msg.get("content") or "").strip()
+                cand = msg["content"].strip()
                 if cand and cand != text.strip():
                     prior_user = cand
             if prior_user and prior_assistant:
                 break
-
-    # Cache key includes a fingerprint of the prior turn so two different
-    # conversations with the same `text` don't collide.
-    history_fp = (prior_user[:120] + "|" + prior_assistant[:120]).lower()
-    key = _cache_key(text, history_fp)
-    with _LOCK:
-        cached = _CACHE.get(key)
-        if cached is not None:
-            _CACHE.move_to_end(key)
-            return PlannerResult(plan=cached, attempts=0, elapsed_s=0.0)
 
     user_msg = text.strip()
     if prior_user or prior_assistant:
@@ -219,6 +208,15 @@ def plan_query(text: str, *,
                 f"{prior_assistant[:1800]}"
             )
         user_msg = "\n\n".join(ctx_parts) + f"\n\nCurrent query: {user_msg}"
+
+    # Hash the exact prompt, including the summarized assistant table.
+    # Store private copies: the executor can mutate nested step arguments.
+    key = prompt_key(LLM_PLANNER_MODEL, user_msg)
+    with _LOCK:
+        cached = _CACHE.get(key)
+        if cached is not None:
+            _CACHE.move_to_end(key)
+            return PlannerResult(plan=deepcopy(cached), clarify=cached.clarify)
 
     t_overall = time.perf_counter()
     last_validation: Optional[ValidationReport] = None
@@ -256,7 +254,7 @@ def plan_query(text: str, *,
         # Clarify-only plans are terminal and valid.
         if plan.clarify and not plan.steps:
             with _LOCK:
-                _CACHE[key] = plan
+                _CACHE[key] = deepcopy(plan)
                 if len(_CACHE) > _CACHE_MAX:
                     _CACHE.popitem(last=False)
             return PlannerResult(
@@ -270,7 +268,7 @@ def plan_query(text: str, *,
         last_validation = report
         if report.ok:
             with _LOCK:
-                _CACHE[key] = plan
+                _CACHE[key] = deepcopy(plan)
                 if len(_CACHE) > _CACHE_MAX:
                     _CACHE.popitem(last=False)
             return PlannerResult(
@@ -366,6 +364,7 @@ def _call_ollama(user_msg: str) -> str:
             "num_ctx": budget.ctx,
         },
         "keep_alive": -1,
+        "think": False,
     }
     try:
         r = requests.post(f"{OLLAMA_HOST}/api/chat",
@@ -379,7 +378,7 @@ def _call_ollama(user_msg: str) -> str:
                             payload.get("options", {}).get("num_ctx"), resp)
         except Exception:
             pass
-        return ((resp.get("message") or {}).get("content") or "").strip()
+        return final_text(resp)
     except Exception as e:
         log.warning("llm_planner Ollama call failed: %s", e)
         return ""
@@ -388,63 +387,38 @@ def _call_ollama(user_msg: str) -> str:
 # ---------- JSON extraction ----------
 
 
-_FENCE_RE = None  # compiled lazily
-
-
 def _parse_json(text: str) -> Optional[dict]:
-    """Pull a JSON object out of the LLM response.
+    """Reject invalid step shapes before tolerant PlanSpec coercion.
 
-    Tolerates accidental markdown fences (`` ```json … ``` `` ) and
-    leading prose like "Here is the plan: { ... }". Stops at the first
-    top-level object. Returns None on hopeless garbage.
+    Dropping a bad optional flag, argument or dependency could change
+    which corpus operation runs. Ask for a fresh plan instead.
     """
-    if not text:
+    obj = json_object(text)
+    if obj is None:
         return None
-    s = text.strip()
-    # strip fences if present
-    if s.startswith("```"):
-        # remove opening fence up to newline
-        nl = s.find("\n")
-        if nl > 0:
-            s = s[nl + 1:]
-        # remove trailing fence
-        if s.rstrip().endswith("```"):
-            s = s.rstrip()[:-3].rstrip()
-    # Direct parse first — `format=json` should give us a clean object.
-    try:
-        return json.loads(s)
-    except json.JSONDecodeError:
-        pass
-    # Fallback: find the first { and try to balance braces.
-    start = s.find("{")
-    if start < 0:
+    clarify = obj.get("clarify")
+    steps = obj.get("steps", [])
+    if not isinstance(steps, list):
         return None
-    depth = 0
-    in_str = False
-    escape = False
-    for i, ch in enumerate(s[start:], start=start):
-        if escape:
-            escape = False
-            continue
-        if ch == "\\":
-            escape = True
-            continue
-        if ch == '"':
-            in_str = not in_str
-            continue
-        if in_str:
-            continue
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                blob = s[start:i + 1]
-                try:
-                    return json.loads(blob)
-                except json.JSONDecodeError:
-                    return None
-    return None
+    if clarify is not None and not isinstance(clarify, str):
+        return None
+    if not steps and not (clarify or "").strip():
+        return None
+    if steps and (clarify or "").strip():
+        return None
+    for step in steps:
+        if not isinstance(step, dict):
+            return None
+        for key in ("args", "arguments"):
+            if key in step and not isinstance(step[key], dict):
+                return None
+        for key in ("needs", "depends_on"):
+            if key in step and (not isinstance(step[key], list)
+                                or not all(isinstance(n, str) for n in step[key])):
+                return None
+        if "optional" in step and not isinstance(step["optional"], bool):
+            return None
+    return obj
 
 
 def _summarize_assistant_for_planner(content: str, max_chars: int = 1800) -> str:

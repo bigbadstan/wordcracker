@@ -113,7 +113,7 @@ class RendererSendsNumCtx(unittest.TestCase):
                 def raise_for_status(self): pass
                 def iter_lines(self):
                     import json as _j
-                    return [_j.dumps(self.json()).encode()]
+                    return [_j.dumps(dict(self.json(), done=True)).encode()]
                 def close(self): pass
                 def json(self):
                     return {"message": {"content": "ok"},
@@ -151,7 +151,7 @@ class RendererSendsNumCtx(unittest.TestCase):
                 def raise_for_status(self): pass
                 def iter_lines(self):
                     import json as _j
-                    return [_j.dumps(self.json()).encode()]
+                    return [_j.dumps(dict(self.json(), done=True)).encode()]
                 def close(self): pass
                 def json(self):
                     return {"message": {"content": "ok"},

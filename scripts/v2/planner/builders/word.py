@@ -7,6 +7,8 @@ Phase 4 / T4 (REMEDIATION_BRIEF) — extracted from plan.py.
 """
 from __future__ import annotations
 
+from scripts.v2.patterns.registry import WORD_TREND_RE
+
 from scripts.v2.planner.entities import Entities
 from scripts.v2.planner.builders._common import (
     PlanStep,
@@ -256,9 +258,10 @@ def _plan_word_timeline(e: Entities) -> QueryPlan:
         for q, q2 in (('"', '"'), ('«', '»'), ('"', '"'),
                        ("'", "'"), ("'", "'"))
     ))
-    use_trend_default = trend_query and not word_in_quotes
+    specific = e.word and (word_in_quotes or WORD_TREND_RE.search(raw_lc))
+    use_trend_default = trend_query and not specific
 
-    if e.year_from and not e.year_to:
+    if e.year_from and not e.year_to and not specific:
         tool_name = ("words_appearing_after" if rise_direction
                       else "words_disappearing_after")
         return QueryPlan(
@@ -304,10 +307,19 @@ def _plan_word_timeline(e: Entities) -> QueryPlan:
                      f"({', '.join(multi_words[:5])})"),
         )
     if e.word:
+        notes = []
+        if e.year_from or e.year_to:
+            notes.append(
+                f"Покажи динамику слова в запрошенном интервале "
+                f"{e.year_from or '…'}–{e.year_to or '…'} по доступным "
+                "25-летним периодам. Отметь пересечение границ и фактическую "
+                "основу датировки. Не выдумывай годовые значения."
+            )
         return QueryPlan(
             intent="word_timeline", entities=e,
             steps=[PlanStep(tool="word_freq_timeline",
                             args={"word": e.word, "bucket_years": 25})],
+            render_notes=notes,
             expected_cost="medium",
             explain=f"word_freq_timeline({e.word})",
         )

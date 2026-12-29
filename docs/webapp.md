@@ -27,7 +27,7 @@ Ollama НАТИВНЫЙ /api/chat (НИКОГДА /v1 — теряет tool-call
 { "question": "string", "data_only": false }
 ```
 
-`history` принимается и **игнорируется до S9**; `project_id` появится в S7.
+Оба сервиса используют до 50 последних реплик (до 64 КиБ UTF-8). Принимаются только роли user и assistant с непустым текстом. Историю передаёт клиент.
 Ответ — `text/event-stream`.
 
 | event | data | смысл |

@@ -92,8 +92,8 @@ def _plan_top_authors_is_books_query(raw_text: str) -> bool:
     A book-word that appears only inside the metric phrase «по числу/
     количеству книг» does NOT make it a books query — «топ-10 по числу
     книг» ranks authors BY book count. Strip the metric phrase first,
-    then probe. Any author-word anywhere keeps the authors path («топ-5
-    авторов по числу книг» mentions both and stays authors).
+    then probe. The head noun comes first: «книг британских авторов»
+    ranks books, while «авторов по числу книг» ranks authors.
     """
     import re as _re
     s = (raw_text or "").lower()
@@ -101,19 +101,18 @@ def _plan_top_authors_is_books_query(raw_text: str) -> bool:
         return False  # programmatic entities without raw text → status quo
     s = _re.sub(r"\b(по|by)\s+(числу|количеству|кол-ву|number\s+of|count\s+of)"
                 r"\s+(книг|books?)\w*", " ", s)
-    has_books = _re.search(r"\bкниг\w*|\bbooks?\b", s) is not None
-    has_authors = _re.search(
-        r"автор\w*|писател\w*|\bauthors?\b|\bwriters?\b", s) is not None
-    return has_books and not has_authors
+    books = _re.search(r"\bкниг\w*|\bbooks?\b", s)
+    authors = _re.search(r"автор\w*|писател\w*|\bauthors?\b|\bwriters?\b", s)
+    return bool(books and (not authors or books.start() < authors.start()))
 
 
 def _plan_top_authors(e: Entities) -> QueryPlan:
     # Books-not-authors phrasing → the popularity-books plan. Delegate to
     # `_plan_book_recommendation` (R6 — no copy-paste): it already emits
-    # top_books_by_downloads(top, lang) and W-9 honest disclosures for the
-    # filters that tool can't honor (country/year/level). Checked BEFORE
+    # the filtered popularity ranking and W-9 honest disclosures for
+    # unsupported filters. Checked BEFORE
     # the country branch so «самые популярные британские книги» returns
-    # books with a disclosed country limit, not a table of authors.
+    # books filtered by author origin.
     if _plan_top_authors_is_books_query((e.raw_misc or {}).get("raw_text", "")):
         return _plan_book_recommendation(e)
     # Honor `top_metric` when user said «по скачиваниям» / «по токенам».
@@ -478,8 +477,15 @@ def _plan_author_lookup(e: Entities) -> QueryPlan:
     already returns `sample_titles` (up to 10) + `books_matched` count.
     Renderer formats the list; the LLM prompt's strict-facts rule keeps
     it bounded to actual data."""
+    # The bare genitive pattern «книги Диккенса» outranks top_authors_books.
+    # A ranked list needs the actual downloads, not a sample of titles.
     if not e.author_regex:
         return _need_author(e)
+    if e.top_n or e.top_metric == "downloads":
+        if e.cefr:
+            from scripts.v2.planner.builders.learning import _plan_learning_books
+            return _plan_learning_books(e)
+        return _plan_book_recommendation(e)
     # S-R5b — for THIS intent, a clearly dominant homonym resolves to the
     # leader (and lists the books) instead of clarifying. Other intents
     # keep the bare-surname clarify (E13 / W-1 untouched).

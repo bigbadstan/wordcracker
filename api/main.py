@@ -27,7 +27,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 # fastapi>=0.135 ships fastapi.sse; older pins fall back to sse-starlette.
 # Which one won is recorded in decisions.md D17 and surfaced on
@@ -55,6 +55,7 @@ except ImportError:  # pragma: no cover - depends on installed fastapi
         return EventSourceResponse(gen())
 
 from scripts.api_loop import stream_answer
+from scripts.chat_input import MAX_QUESTION_CHARS, clean_history, clean_text
 from scripts.v2.__version__ import ANALYTICS_VERSION
 from api.export import safe_filename, tables_to_xlsx
 
@@ -125,16 +126,24 @@ def ready():
 # ---------- query (SSE) ----------
 
 class QueryBody(BaseModel):
-    question: str = Field(min_length=1, max_length=4000)
+    question: str = Field(min_length=1, max_length=MAX_QUESTION_CHARS)
     data_only: bool = False
-    # Accepted but ignored until S9 (#4) — documented in webapp.md.
     history: list[dict] | None = None
+
+    @field_validator("question")
+    @classmethod
+    def check_question(cls, text):
+        question = clean_text(text)
+        if not question:
+            raise ValueError("empty question")
+        return question
 
 
 @app.post("/api/query")
 def query(body: QueryBody):
     def frames():
-        for ev in stream_answer(body.question, data_only=body.data_only):
+        for ev in stream_answer(body.question, data_only=body.data_only,
+                                history=clean_history(body.history)):
             # default=str — last-resort safety net only; table cells are
             # already native scalars (N1, table_extract._scalar).
             yield ev["event"], json.dumps(ev["data"], ensure_ascii=False,
