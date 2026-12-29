@@ -1,6 +1,7 @@
 """v2 affinity_by_author + compare_authors — author-level stylistic stats."""
 from __future__ import annotations
 
+import json
 import logging
 import sys
 from pathlib import Path
@@ -485,6 +486,23 @@ def affinity_by_author(author_regex: str, top: int = 50,
     return result
 
 
+def _attach_affinity_sample(side: dict, selector: str) -> None:
+    """Read the sample used by spgc_author_affinity, not the extended catalogue."""
+    from scripts.rag_tools import DERIVED_DIR, _slug
+    slug = _slug(selector)
+    if side.get("regex") != selector or side.get("slug") != slug:
+        return
+    try:
+        meta = json.loads((DERIVED_DIR / f"{slug}_affinity_meta.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(meta, dict) or meta.get("author_pattern") != selector or meta.get("lang") != "en":
+        return
+    matched, used = meta.get("books_matched"), meta.get("books_aggregated")
+    if type(matched) is int and type(used) is int and 0 < used <= matched:
+        side.update(books_matched=matched, books_aggregated=used)
+
+
 @tool(
     name="compare_authors",
     category="authors",
@@ -516,7 +534,7 @@ def affinity_by_author(author_regex: str, top: int = 50,
     # cosine_similarity / shared_high_affinity directly per row (E38
     # «—»-in-every-cell symptom). Bump invalidates cached results that
     # lacked the `entities` key.
-    wrapper_version="v6-w3-compare-entities",
+    wrapper_version="v7-affinity-sample",
 )
 @v1_contract(v1_fn="scripts.rag_tools.compare_authors",
              schema=V1CompareAuthors)
@@ -617,6 +635,8 @@ def compare_authors(author1_regex: str, author2_regex: str, top: int = 20,
             ("top_unique_a", author1_regex, a1d),
             ("top_unique_b", author2_regex, a2d),
         ):
+            if nested is not None:
+                _attach_affinity_sample(nested, side_regex)
             side_rows = raw.get(side_key) or []
             if not side_rows:
                 continue

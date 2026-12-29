@@ -206,3 +206,44 @@ def test_rank_injection_and_render_skip_unidentified_and_repeated_editions():
     text = render_evidence(p, [pool, score])
     assert text.count("| Three |") == 1 and "пропущены" in text
     assert "71.2 | **Рекомендую**" in text
+
+
+@pytest.mark.parametrize("q,sentence", [
+    ("Что значит bank в предложении The boat reached the bank?", "The boat reached the bank"),
+    ("Что значит «bank» в предложении «I deposited money at the bank»?", "I deposited money at the bank"),
+    ("What does bank mean in the sentence “The boat reached the bank”?", "The boat reached the bank"),
+])
+def test_sentence_is_annotation_context_not_a_book(q, sentence):
+    p = _plan(q)
+    assert p.intent == "word_contexts" and p.entities.word == "bank"
+    assert not p.entities.book_title and not p.entities.book_id
+    annotations = [s for s in p.steps if s.tool == "enrich_word"]
+    assert len(annotations) == 1 and annotations[0].args["contexts"] == [sentence]
+    assert not annotations[0].optional
+
+
+def test_unsupported_word_does_not_use_a_semantic_neighbour_as_proof():
+    p = _plan("Что значит blorfliking?")
+    results = [
+        ToolResult.success("hybrid_search", {"matches": [{"snippet": "Nothing in common."}]}),
+        ToolResult.success("enrich_word", {"translation_ru": "Выдумка"}),
+        ToolResult.fail("word_etymology", "not_found", "not found"),
+    ]
+    text = render_evidence(p, results)
+    assert "подтвердить" in text and "Выдумка" not in text
+    results[0].data["matches"][0]["snippet"] = "One blorfliking."
+    assert render_evidence(p, results) is None
+
+
+@pytest.mark.parametrize("sentence,meaning", [
+    ("The boat reached the bank", "берег"),
+    ("I deposited money at the bank", "банк"),
+])
+def test_show_only_the_generated_meaning_for_the_supplied_sentence(sentence, meaning):
+    p = _plan(f"Что значит bank в предложении {sentence}?")
+    answer = render_evidence(p, [ToolResult.success(
+        "enrich_word", {"translation_ru": meaning}, query={"word": "bank"},
+    )])
+    assert f"«{meaning}»" in answer and "модель" in answer
+    failed = ToolResult.fail("enrich_word", "timeout", "private")
+    assert "подтвердить" in render_evidence(p, [failed])

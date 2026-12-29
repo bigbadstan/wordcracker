@@ -63,6 +63,16 @@ def _fake_stream(question, data_only=False, **kw):
 
 
 class TestQuerySse:
+    def test_trace_and_table_are_valid_browser_json(self, client, monkeypatch):
+        def fake(question, **kwargs):
+            yield {"event": "trace", "data": {"score": float("inf")}}
+            yield {"event": "table", "data": {"rows": [[float("nan"), "NaN"]]}}
+        monkeypatch.setattr(api_main, "stream_answer", fake)
+        response = client.post("/api/query", json={"question": "test"})
+        frames = [json.loads(line[5:], parse_constant=pytest.fail)
+                  for line in response.text.splitlines() if line.startswith("data:")]
+        assert frames == [{"score": None}, {"rows": [[None, "NaN"]]}]
+
     def test_content_type_and_frames(self, client, monkeypatch):
         monkeypatch.setattr(api_main, "stream_answer", _fake_stream)
         r = client.post("/api/query", json={"question": "тест"})

@@ -30,6 +30,7 @@ from scripts.chat_input import (
     MAX_HISTORY_TURNS, MAX_HISTORY_BYTES, MAX_QUESTION_CHARS,
     clean_text, clean_history,
 )
+from scripts.json_output import public_json
 from rag_query import ASSISTANT_NAME
 from rag_query import TOOLS_SPEC  # combined rag_tools + learning_tools
 
@@ -1148,7 +1149,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise EOFError("pipeline ended without an answer")
                     if failed or budget_exceeded:
                         ev = {**ev, "stop_reason": "tool_error" if failed else "max_iterations"}
-                line = "data: " + json.dumps(ev, ensure_ascii=False, default=str) + "\n\n"
+                line = "data: " + public_json(ev) + "\n\n"
                 try:
                     self.wfile.write(line.encode("utf-8"))
                     self.wfile.flush()
@@ -1302,7 +1303,7 @@ class Handler(BaseHTTPRequestHandler):
         print(f"[chat:v2] {res['iterations']} iter, "
               f"{len(res['tool_calls'])} call(s), {res['elapsed_sec']}s "
               f"(wall {time.time()-t0:.1f}s)", file=sys.stderr)
-        return self._send(200, json.dumps(res, ensure_ascii=False, default=str),
+        return self._send(200, public_json(res),
                           "application/json; charset=utf-8")
 
 

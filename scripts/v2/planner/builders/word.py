@@ -25,6 +25,18 @@ from scripts.v2.planner.builders._common import (
 def _plan_word_contexts(e: Entities) -> QueryPlan:
     if not e.word:
         return _need_word(e)
+    example = (e.raw_misc or {}).get("usage_example")
+    if example:
+        # The exact sentence selects the sense and is part of the
+        # annotation cache key. Unrelated passages can use another sense.
+        return QueryPlan(
+            intent="word_contexts", entities=e,
+            steps=[PlanStep(tool="enrich_word", args={
+                "word": e.word, "contexts": [example], "target_lang": "ru",
+            })],
+            expected_cost="medium",
+            explain=f"enrich_word({e.word}) with the supplied sentence",
+        )
     if e.book_id or e.book_title:
         # Never broaden a request for one title to all works by its
         # author or to the global word card.

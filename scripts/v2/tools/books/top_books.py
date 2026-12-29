@@ -8,6 +8,7 @@ _REPO = Path(__file__).resolve().parents[3]
 if str(_REPO) not in sys.path:
     sys.path.insert(0, str(_REPO))
 
+from scripts.json_output import finite_numbers
 from scripts.v2.tool_registry import tool
 from scripts.v2._types import Coverage, ToolResult, ToolWarning
 from scripts.v2.contracts import v1_contract
@@ -64,9 +65,10 @@ def top_books_by_country(country: str, top: int = 20, lang: str = "en",
     books = books.sort_values(["downloads", "id"], ascending=[False, True]).drop_duplicates("id")
     ranked = books.head(top)
     rows = [
-        {"id": row.id, "title": row.title, "author": row.author,
+        {"id": row.id, "title": row.title if pd.notna(row.title) else None,
+         "author": row.author if pd.notna(row.author) else None,
          "downloads": int(row.downloads)}
-        for row in ranked.fillna({"title": ""}).itertuples(index=False)
+        for row in ranked.itertuples(index=False)
     ]
     result = ToolResult.success(
         tool=name, query=query,
@@ -97,14 +99,14 @@ def top_books_by_country(country: str, top: int = 20, lang: str = "en",
     requires=[],
     cost="cheap",
     cacheable=True,
-    wrapper_version="v2-phase2-contract",
+    wrapper_version="v3-finite-metadata",
 )
 @v1_contract(v1_fn="scripts.rag_tools.top_books_by_downloads",
              schema=V1TopBooksByDownloads)
 def top_books_by_downloads(top: int = 20, lang: str = "en",
                            author_regex: str | None = None) -> ToolResult:
     from scripts.rag_tools import top_books_by_downloads as _v1
-    raw = _v1(top=top, lang=lang, author_regex=author_regex)
+    raw = finite_numbers(_v1(top=top, lang=lang, author_regex=author_regex))
     query = {"top": top, "lang": lang, "author_regex": author_regex}
     if isinstance(raw, dict) and raw.get("error"):
         return ToolResult.fail(tool="top_books_by_downloads",
@@ -143,7 +145,7 @@ def top_books_by_downloads(top: int = 20, lang: str = "en",
     requires=[],
     cost="cheap",
     cacheable=True,
-    wrapper_version="v2-phase2-contract",
+    wrapper_version="v3-finite-metadata",
 )
 @v1_contract(v1_fn="scripts.rag_tools.top_books_by_recency",
              schema=V1TopBooksByRecency)
@@ -151,7 +153,7 @@ def top_books_by_recency(top: int = 20, lang: str = "en",
                          author_regex: str | None = None,
                          metric: str = "pg_id") -> ToolResult:
     from scripts.rag_tools import top_books_by_recency as _v1
-    raw = _v1(top=top, lang=lang, author_regex=author_regex, metric=metric)
+    raw = finite_numbers(_v1(top=top, lang=lang, author_regex=author_regex, metric=metric))
     query = {"top": top, "lang": lang, "author_regex": author_regex,
              "metric": metric}
     if isinstance(raw, dict) and raw.get("error"):
@@ -254,10 +256,9 @@ def _attach_top_books_view(result, rows, *, metric: str, top: int,
             if not isinstance(r, dict):
                 continue
             # V1TopBooksByDownloads / V1TopBooksByRecency row_keys:
-            # id, title, author, downloads, author_birth, pub_year, pg_id.
-            v = r.get(metric)
-            if v is None:
-                v = r.get("downloads") if metric != "pub_year" else r.get("pub_year")
+            # The edition ID lives under 'id'. A download count cannot
+            # substitute for an absent PG identifier.
+            v = r.get("id") if metric == "pg_id" else r.get(metric)
             view_rows.append({
                 "rank": i,
                 "title": r.get("title") or "—",

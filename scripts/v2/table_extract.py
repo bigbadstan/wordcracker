@@ -20,15 +20,17 @@ values, else one row of its scalars).
 """
 from __future__ import annotations
 
-import json
 import logging
+import re
 from typing import Any, Callable
+
+from scripts.json_output import finite_numbers, public_json
 
 log = logging.getLogger("wordcracker.table_extract")
 
 # Columns that mark a cell as dispatchable back into chat (B105).
 # Backend has shipped title+pg_id together since B100.
-_BOOK_ID_COLS = ("pg_id",)
+_RANKED_BOOK_TOOLS = {"top_books_by_country", "top_books_by_downloads", "top_books_by_recency"}
 _BOOK_LABEL_COLS = ("title", "book", "book_title")
 _WORD_COLS = ("word", "token", "ngram", "lemma")
 
@@ -37,7 +39,7 @@ def _scalar(v: Any) -> Any:
     """Table cell → native scalar. Numbers stay numbers (N1): a stringified
     number turns the xlsx cell into text and breaks sorting/sums."""
     if v is None or isinstance(v, (bool, int, float, str)):
-        return v
+        return finite_numbers(v)
     item = getattr(v, "item", None)        # numpy.int64 / float32 / bool_
     if callable(item):
         try:
@@ -48,7 +50,7 @@ def _scalar(v: Any) -> Any:
         # Nested values should be flattened by a bespoke extractor; this
         # is the generic fallback so the cell is at least readable.
         try:
-            return json.dumps(v, ensure_ascii=False, default=str)
+            return public_json(v)
         except (TypeError, ValueError):
             return str(v)
     return str(v)
@@ -67,15 +69,14 @@ def _columns_of(records: list[dict]) -> list[str]:
     return cols
 
 
-def _col_meta(columns: list[str]) -> dict | None:
+def _col_meta(columns: list[str], *, ranked_ids: bool = False) -> dict | None:
     """B105 — mark columns whose cells dispatch a chat query on click.
     Optional: absent meta simply means no clickable cells."""
     meta: dict = {}
-    has_book_id = any(c in columns for c in _BOOK_ID_COLS)
-    if has_book_id:
+    if "pg_id" in columns or ranked_ids:
         for c in columns:
             if c in _BOOK_LABEL_COLS:
-                meta[c] = {"kind": "book", "id_col": "pg_id"}
+                meta[c] = {"kind": "book", "id_col": "pg_id" if "pg_id" in columns else "id"}
                 break
     for c in columns:
         if c in _WORD_COLS:
@@ -98,7 +99,11 @@ def _table_from_records(tool: str, records: list[dict]) -> dict | None:
         "columns": columns,
         "rows": [[_scalar(rec.get(c)) for c in columns] for rec in records],
     }
-    meta = _col_meta(columns)
+    # Only these three book rankings call the edition column 'id'.
+    # Other tools may expose unrelated identifiers under the same name.
+    ranked_ids = tool in _RANKED_BOOK_TOOLS and all(
+        isinstance(r.get("id"), str) and re.fullmatch(r"PG[0-9]+", r["id"]) for r in records)
+    meta = _col_meta(columns, ranked_ids=ranked_ids)
     if meta:
         table["col_meta"] = meta
     return table

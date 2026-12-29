@@ -110,6 +110,11 @@ READING_CASES = {
         ("А существительные?", "Теперь глаголы"),
         ("Какие существительные?", "Глаголы Уайльда"),
     ),
+    "word_sentence": (
+        ("Что значит bank в предложении The boat reached the bank?",
+         "What does bank mean in the sentence I went to the bank?"),
+        ("Что значит bank?", "Покажи примеры слова bank в Дракуле"),
+    ),
     "book_language": (
         ("английские книги", "French novels"),
         ("английские авторы", "books by French writers"),

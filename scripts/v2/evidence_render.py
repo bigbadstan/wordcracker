@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from html import escape
 from math import isfinite
+import re
 from typing import TYPE_CHECKING
 
 from scripts.v2._types import ToolResult
@@ -153,8 +154,15 @@ def _compare(results: list[ToolResult], ru: bool) -> list[str]:
             ))
         else:
             sections.append("Общих маркеров не найдено." if ru else "No shared markers were found.")
-    for name, rows in zip(names, sides):
-        sections.extend(["### " + name, _table(rows, ru)])
+    for name, rows, side in zip(names, sides, (d["author1"], d["author2"])):
+        used, matched = side.get("books_aggregated"), side.get("books_matched")
+        if type(used) is int and type(matched) is int and 0 < used <= matched:
+            scope = (f"В расчёте учтено книг из англоязычной выборки SPGC — {used} из {matched}." if ru else
+                     f"Counts cover {used} of {matched} books in the English SPGC sample.")
+        else:
+            scope = ("Подсчёт ограничен книгами англоязычной выборки SPGC с доступной статистикой." if ru else
+                     "Counts cover books with available statistics in the English SPGC sample.")
+        sections.extend(["### " + name, scope, _table(rows, ru)])
     return sections
 
 
@@ -334,7 +342,8 @@ def _ranked_books(plan: QueryPlan, results: list[ToolResult], ru: bool) -> str |
             continue
         if not pg.startswith("PG"):
             return None
-        books[pg] = [_label(row["title"]), _label(safe_str(row.get("author"))), _number(row["downloads"])]
+        books[pg] = [_label(safe_str(row.get("title"), default=pg)),
+                     _label(safe_str(row.get("author"))), _number(row["downloads"])]
     if not books:
         return ("Нет книг с подтверждённым идентификатором издания." if ru else
                 "No books had a confirmed edition ID.")
@@ -376,6 +385,38 @@ def _ranked_books(plan: QueryPlan, results: list[ToolResult], ru: bool) -> str |
     return "\n\n".join(sections)
 
 
+def _word_meaning(plan: QueryPlan, results: list[ToolResult], ru: bool) -> str | None:
+    word = plan.entities.word
+    if not word:
+        return None
+    unavailable = (f"Не удалось подтвердить значение слова «{_label(word)}». Проверьте написание или уточните контекст."
+                   if ru else f"Could not verify the meaning of “{_label(word)}”. Check its spelling or provide context.")
+    example = (plan.entities.raw_misc or {}).get("usage_example")
+    token = re.compile(r"(?<!\w)" + re.escape(word) + r"(?!\w)", re.I)
+    if example and len(results) == len(plan.steps) == 1:
+        r = results[0]
+        if (r.tool != "enrich_word" or not r.ok or r.query.get("word") != word
+                or r.data_validity == DataValidity.BROKEN or not isinstance(r.data, dict)
+                or r.data.get("propn_gate") or not token.search(example)
+                or plan.steps[0].args.get("contexts") != [example]):
+            return unavailable
+        value = r.data.get("translation_ru") if ru else r.data.get("definition_en")
+        if not value:
+            return unavailable
+        return (f"В этом предложении **{_label(word)}** означает «{_label(value)}». "
+                "Перевод предложен моделью с учётом контекста." if ru else
+                f"**{_label(word)}** — {_label(value)}\n\nThis is a model-generated interpretation.")
+    if [r.tool for r in results] == ["hybrid_search", "enrich_word", "word_etymology"]:
+        # A semantic neighbour alone is no proof the requested word exists.
+        search, _, etymology = results
+        matches = (search.data or {}).get("matches", []) if search.ok else []
+        if etymology.ok and (etymology.data or {}).get("family_chain"):
+            return None
+        if not any(token.search(str(m.get("snippet") or "")) for m in matches if isinstance(m, dict)):
+            return unavailable
+    return None
+
+
 def _edition_examples(plan: QueryPlan, result: ToolResult, ru: bool) -> str:
     pg, word = plan.entities.book_id, plan.entities.word
     unavailable = ("Не удалось подтвердить примеры в указанном издании." if ru else
@@ -410,6 +451,8 @@ def render_evidence(plan: QueryPlan, results: list[ToolResult], *,
         if (plan.intent == "word_contexts" and plan.entities.book_id
                 and len(plan.steps) == len(results) == 1 and plan.steps[0].tool == "hybrid_search"):
             return _edition_examples(plan, results[0], ru)
+        if plan.intent == "word_contexts":
+            return _word_meaning(plan, results, ru)
         if plan.intent in {"learning_books", "book_recommendation", "book_extremum"}:
             return _ranked_books(plan, results, ru)
         return _keyness(plan, results, ru)

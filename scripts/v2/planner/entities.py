@@ -17,7 +17,8 @@ from pathlib import Path
 from typing import Literal
 
 from scripts.v2.patterns.registry import (
-    BOOK_COUNT_RE, BOOK_LANGUAGE_RE, EXPLICIT_TEXT_LANGUAGE_RE, LANGUAGE_ONLY_RE,
+    BOOK_COUNT_RE, BOOK_LANGUAGE_RE, BOOK_ORIGIN_RE, EXPLICIT_TEXT_LANGUAGE_RE, LANGUAGE_ONLY_RE,
+    WORD_SENTENCE_RE,
 )
 
 
@@ -1290,7 +1291,11 @@ def _find_country(text: str) -> str | None:
     Cyrillic stems (русск, немецк, ...) still substring-match because they
     cover natural Russian morphology (немецк-ий/-ого/-ому/-ом/-их/-ие).
     """
-    s = LANGUAGE_ONLY_RE.sub(" ", EXPLICIT_TEXT_LANGUAGE_RE.sub(" ", BOOK_LANGUAGE_RE.sub(" ", text))).lower()
+    # A bare national-literature hint ("French novel") remains a country
+    # hint too. Only discard it when the author has a separate origin.
+    if BOOK_ORIGIN_RE.search(text):
+        text = BOOK_LANGUAGE_RE.sub(" ", text)
+    s = LANGUAGE_ONLY_RE.sub(" ", EXPLICIT_TEXT_LANGUAGE_RE.sub(" ", text)).lower()
     for k, v in COUNTRY_ALIASES.items():
         # Cyrillic / non-ASCII stem → keep substring match (covers Russian
         # declensions: русск-ий, русск-ого, etc.)
@@ -1586,6 +1591,14 @@ def extract(text: str) -> Entities:
     # which strip preserves; but if a trigger sits ONLY in the
     # preamble, that's the user's fault for ambiguous phrasing).
     text = _strip_roleplay_preamble(text)
+    # A quoted usage example is neither a title nor a search scope.
+    # Extract it before looking up books and author aliases in the text.
+    example = WORD_SENTENCE_RE.fullmatch(text)
+    if example:
+        sentence = example["sentence"].strip().removesuffix("?").strip(" \"'«»“”")
+        if sentence:
+            return Entities(word=example["word"].lower(),
+                            raw_misc={"raw_text": text, "usage_example": sentence})
 
     author_hits = _find_authors(text)
     primary_author = author_hits[0] if author_hits else (None, None)

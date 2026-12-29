@@ -23,7 +23,7 @@
       "path": "v2/contracts/fixtures/scripts.learning_tools.book_archaic_words.json",
       "size_bytes": 1215,
       "status": "ok",
-      "v1_fingerprint": "5d75f159d468",
+      "v1_fingerprint": "66f3061cafaa",
       "v1_qualname": "scripts.learning_tools.book_archaic_words"
     },
     {
@@ -103,7 +103,7 @@
       "path": "v2/contracts/fixtures/scripts.rag_tools.compare_authors.json",
       "size_bytes": 9320,
       "status": "ok",
-      "v1_fingerprint": "06d97e8a8b23",
+      "v1_fingerprint": "534006892fd6",
       "v1_qualname": "scripts.rag_tools.compare_authors"
     },
     {
@@ -127,7 +127,7 @@
       "path": "v2/contracts/fixtures/scripts.rag_tools.find_book.json",
       "size_bytes": 1229,
       "status": "ok",
-      "v1_fingerprint": "3ec3db1c07a3",
+      "v1_fingerprint": "e3d60e4b3d14",
       "v1_qualname": "scripts.rag_tools.find_book"
     },
     {
@@ -151,7 +151,7 @@
       "path": "v2/contracts/fixtures/scripts.rag_tools.semantic_search.json",
       "size_bytes": 5845,
       "status": "ok",
-      "v1_fingerprint": "4eb36c095af8",
+      "v1_fingerprint": "17237cc4e5a8",
       "v1_qualname": "scripts.rag_tools.semantic_search"
     },
     {
@@ -175,7 +175,7 @@
       "path": "v2/contracts/fixtures/scripts.rag_tools.top_books_by_downloads.json",
       "size_bytes": 886,
       "status": "ok",
-      "v1_fingerprint": "50895ebc14a4",
+      "v1_fingerprint": "6308279f90ca",
       "v1_qualname": "scripts.rag_tools.top_books_by_downloads"
     },
     {
@@ -183,7 +183,7 @@
       "path": "v2/contracts/fixtures/scripts.rag_tools.top_books_by_recency.json",
       "size_bytes": 1448,
       "status": "ok",
-      "v1_fingerprint": "072195f97b4d",
+      "v1_fingerprint": "cd2e1f759375",
       "v1_qualname": "scripts.rag_tools.top_books_by_recency"
     },
     {

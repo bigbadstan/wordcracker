@@ -15,7 +15,6 @@ Key rules (plan.md §3, CLAUDE.md «Web app»):
 """
 from __future__ import annotations
 
-import json
 import logging
 import os
 import threading
@@ -57,6 +56,7 @@ except ImportError:  # pragma: no cover - depends on installed fastapi
 
 from scripts.api_loop import stream_answer
 from scripts.chat_input import MAX_QUESTION_CHARS, clean_history, clean_text
+from scripts.json_output import public_json
 from scripts.v2.__version__ import ANALYTICS_VERSION
 from api.export import safe_filename, tables_to_xlsx
 
@@ -174,10 +174,7 @@ def query(body: QueryBody):
         for ev in stream_answer(body.question, data_only=body.data_only,
                                 cancel_event=cancel,
                                 history=clean_history(body.history)):
-            # default=str — last-resort safety net only; table cells are
-            # already native scalars (N1, table_extract._scalar).
-            yield ev["event"], json.dumps(ev["data"], ensure_ascii=False,
-                                          default=str)
+            yield ev["event"], public_json(ev["data"])
     return _sse_response(frames(), cancel)
 
 

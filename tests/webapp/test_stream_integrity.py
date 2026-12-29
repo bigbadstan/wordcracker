@@ -16,6 +16,41 @@ def _run(monkeypatch, *events):
     return list(api_loop.stream_answer("test"))
 
 
+@pytest.mark.parametrize("tool", ["top_books_by_downloads", "top_books_by_recency"])
+def test_missing_author_is_not_a_nonfinite_number(monkeypatch, tool):
+    from scripts import rag_tools
+    from scripts.v2.tools.books import top_books
+    row = {"id": "PG123", "title": "Example", "author": float("nan"), "downloads": 7}
+    monkeypatch.setattr(rag_tools, tool, lambda **kw: {"top": [row]})
+    result = getattr(top_books, tool)()
+    assert result.ok and result.data["top"][0]["author"] is None
+    json.dumps(result.data, allow_nan=False)
+    if tool == "top_books_by_recency":
+        assert result.view.payload["rows"][0]["pg_id"] == "PG123"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_both_chat_paths_return_strict_json(monkeypatch, stream):
+    from scripts import chat_server
+    handler = object.__new__(chat_server.Handler)
+    handler.wfile = io.BytesIO()
+    handler.send_response = handler.send_header = handler.end_headers = lambda *_: None
+    handler.path = "/api/chat/stream" if stream else "/api/chat"
+    handler._read_payload_capped = lambda: ({"question": "test"}, None)
+    response = {"tool_calls": [{"args": {"value": float("nan")}}], "answer": "NaN",
+                "iterations": 1, "elapsed_sec": 0}
+    monkeypatch.setattr(chat_server._READY, "is_set", lambda: True)
+    monkeypatch.setattr(chat_server, "ask", lambda *a, **kw: response)
+    monkeypatch.setattr(chat_server, "ask_stream", lambda *a, **kw: iter([
+        {"event": "answer", "text": "NaN"}, {"event": "done", **response}]))
+    handler.do_POST()
+    payload = handler.wfile.getvalue().decode()
+    if stream:
+        payload = [line[6:] for line in payload.splitlines() if line.startswith("data: ")][-1]
+    body = json.loads(payload, parse_constant=pytest.fail)
+    assert body["tool_calls"][0]["args"]["value"] is None and body["answer"] == "NaN"
+
+
 @pytest.mark.parametrize("extra", [[], [{"event": "error", "message": "internal details"}],
                                     [{"event": "answer", "text": "  "}]])
 def test_done_cannot_promote_a_draft(monkeypatch, extra):

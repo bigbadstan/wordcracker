@@ -95,6 +95,26 @@ def test_compare_all_rows_survive_including_end_of_second_author():
     _assert_audited(text, [r], p)
 
 
+def test_compare_discloses_the_actual_english_sample_per_author(tmp_path):
+    raw = _fixture("rag_tools.compare_authors")
+    first, second = raw["author1"], raw["author2"]
+    for author, matched, used in [(first, 15, 9), (second, 4, 4)]:
+        (tmp_path / f"{author['slug']}_affinity_meta.json").write_text(json.dumps({
+            "author_pattern": author["regex"], "lang": "en",
+            "books_matched": matched, "books_aggregated": used,
+        }), encoding="utf-8")
+    args = dict(author1_regex=first["regex"], author2_regex=second["regex"])
+    p = plan.QueryPlan("author_compare", entities.Entities(),
+                       [plan.PlanStep(tool="compare_authors", args=args)])
+    with patch("scripts.rag_tools.DERIVED_DIR", tmp_path), \
+            patch("scripts.rag_tools.compare_authors", return_value=raw):
+        result = compare_authors(**args)
+    text = render_evidence(p, [result], question="Сравни авторов")
+    assert "9 из 15" in text and "4 из 4" in text and "SPGC" in text
+    assert render_evidence(p, [_cached(result)], question="Сравни авторов") == text
+    _assert_audited(text, [result], p)
+
+
 def test_poe_lovecraft_planner_with_one_empty_side():
     p = _plan("Сравни стиль По и Лавкрафта")
     assert [s.tool for s in p.steps] == ["author_metadata", "author_metadata", "compare_authors"]
@@ -118,6 +138,7 @@ def test_poe_lovecraft_planner_with_one_empty_side():
     assert "### Poe, Edgar Allan" in text and "nevermore" in text
     assert "### Lovecraft, H. P." in text and "не найдено" in text
     assert "Косинус" not in text and "2000" in text
+    assert text.count("выборки SPGC") == 2
     assert render_evidence(p, [_cached(t) for t in results]) == text
     _assert_audited(text, results, p)
 
