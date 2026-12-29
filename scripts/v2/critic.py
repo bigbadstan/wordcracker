@@ -35,7 +35,7 @@ from typing import Literal
 
 import requests
 
-from scripts.v2.llm_response import final_text, json_object
+from scripts.v2.llm_response import final_text, json_object, response_body
 
 log = logging.getLogger("wordcracker.v2.critic")
 
@@ -47,7 +47,7 @@ CRITIC_TIMEOUT_S = int(os.environ.get("WC_CRITIC_TIMEOUT", "30"))
 
 _CRITIC_PROMPT = """Ты — критик-верификатор. Получи ответ + tool_results на котором он построен. Твоя задача — найти ТОЛЬКО ОТКРОВЕННО ВЫДУМАННЫЕ утверждения. ОЧЕНЬ ВАЖНО: ложные срабатывания дороже пропусков. Если не уверен — НЕ флагай.
 
-ДЕФОЛТ: verified=true. Флагай ТОЛЬКО при чёткой фальсификации.
+Сверяй каждое число с полем и строкой той же книги, автора или слова. Число из другой строки или другой единицы измерения не подтверждает утверждение. Аргументы запроса сами по себе не подтверждают результат.
 
 ПРИЗНАКИ ФАЛЬСИФИКАЦИИ (когда обязательно флагать):
 - Число которого ВООБЩЕ нет ни в одном поле tool_results.data (типа «у Толстого 250 книг» когда tool_results показывают 47).
@@ -57,12 +57,11 @@ _CRITIC_PROMPT = """Ты — критик-верификатор. Получи �
 - Ответ заявляет ОПЕРАЦИЮ (фильтрацию, исключение, сортировку), которой нет ни в tool args (query), ни в data (proper_noun_filter / _render_note). Пример: «после фильтрации имён собственных и русских фамилий», когда в query только pos_filter и data не сообщает о дропах имён. Заявленная-но-не-выполненная операция = фабрикация.
 
 НЕ ФЛАГАЙ (data echo — это нормально):
-- Любую таблицу из tool_data — даже если ответ перечисляет 20 строк, считай таблицу одним agreement с data.
+- Таблицу, в которой значения соответствуют строкам и столбцам исходных данных.
 - Числа из data в перифразе («Holmes встречается 4045 раз» → ответ «4 тысячи раз» — это compression, не fabrication).
 - Стилистические комментарии («это типично для викторианцев», «голос Wodehouse») если они общие.
 - Заявления о coverage если в data есть coverage info.
 - Названия инструментов и intent в ответе.
-- Любые цифры внутри tool's `data` поля, даже если они в nested objects.
 
 Верни ТОЛЬКО JSON без markdown, без объяснений:
 {
@@ -72,7 +71,7 @@ _CRITIC_PROMPT = """Ты — критик-верификатор. Получи �
   "summary": "1 предложение"
 }
 
-Empty arrays = clean answer = verified true. Это наиболее частый случай. Не ищи проблем где их нет."""
+Ставь verified=true только после проверки ответа по данным."""
 
 
 @dataclass
@@ -117,29 +116,32 @@ class CriticVerdict:
 
 
 def _build_payload_for_critic(answer: str, tool_results_summary: list[dict],
-                              intent: str) -> dict:
-    """Compact context window for the critic — keep it small so we don't
-    burn 4k tokens just on prior tool dumps.
+                              intent: str, *, compact: bool = True) -> dict:
+    """Build a bounded preview, or include complete evidence for verification.
 
     B119 (R-28) — cap raised 8 → 12 (= RequestBudget.tool_calls_max).
     The learning_books plan is 11 results (top_books pool + 10 ×
     book_readability); the old [:8] silently dropped the readability of
     ranks 7-9, so the critic reviewed against a partial trusted set.
     """
-    compact_results = []
-    for r in tool_results_summary[:12]:
-        compact_results.append({
+    results = []
+    for r in (tool_results_summary[:12] if compact else tool_results_summary):
+        data = r.get("data") if r.get("ok", True) is True else None
+        if isinstance(data, dict):
+            data = {k: v for k, v in data.items() if k != "_render_note"}
+        warnings = [w.get("message") for w in (r.get("warnings") or []) if isinstance(w, dict)]
+        results.append({
             "tool": r.get("tool"),
             "ok": r.get("ok", True),
-            "data": _shrink_table_aware(r.get("data"), max_chars=600),
+            "query": r.get("query"),
+            "data": _shrink_table_aware(data, max_chars=600) if compact else data,
             "coverage": r.get("coverage"),
-            "warnings": [w.get("message") for w in (r.get("warnings") or [])
-                         if isinstance(w, dict)][:3],
+            "warnings": warnings[:3] if compact else warnings,
         })
     return {
         "intent": intent,
-        "tool_results": compact_results,
-        "answer": answer[:3000],
+        "tool_results": results,
+        "answer": answer[:3000] if compact else answer,
     }
 
 
@@ -201,10 +203,8 @@ def _shrink_table_aware(value, *, max_chars: int) -> object:
 # kept flagging «Pride and Prejudice» as fabricated while the title sat
 # in tool data (rank 5 of top_books + its own book_readability result).
 # Before a claim ships to the user, extract the entities it names and
-# check them against the FULL (unshrunken) tool records: an entity that
-# IS in tool data cannot support an «unsupported claim» — drop it.
-# Claims naming entities absent from the data (real fabrications) pass
-# through unchanged.
+# check absence claims against successful tool results. Matching titles
+# alone cannot establish a numeric value or a relationship between rows.
 #
 # R5 — both regexes have positive + negative cases in
 # tests/v2/test_r28_learning_polish.py.
@@ -242,28 +242,23 @@ def filter_claims_with_data_evidence(
 ) -> tuple[list, list]:
     """Split critic claims into (kept, suppressed_by_evidence).
 
-    A claim is suppressed when ANY entity it names occurs (case-
-    insensitive substring) in the serialized data/query of ANY tool
-    record — the full records, not the shrunken critic payload.
-    Claims naming nothing recognizable are kept (numbers-only claims
-    stay the LLM's call)."""
-    blob_parts: list[str] = []
-    for rec in tool_records or []:
-        if not isinstance(rec, dict):
-            continue
-        for key in ("data", "query"):
-            try:
-                blob_parts.append(
-                    json.dumps(rec.get(key), ensure_ascii=False,
-                               default=str))
-            except Exception:
-                blob_parts.append(str(rec.get(key)))
-    blob = " ".join(blob_parts).lower()
+    Only rescue a claim of absence for one grounded entity. A PG id in a
+    query or a failed operation does not establish that it was found.
+    """
+    if not claims:
+        return [], []
+    blob = "\n".join(json.dumps(r.get("data"), ensure_ascii=False, default=str)
+                     for r in tool_records or [] if isinstance(r, dict)
+                     and r.get("ok", True) is True)
     kept: list = []
     suppressed: list = []
     for c in claims:
-        cands = _claim_entity_candidates(str(c))
-        if cands and any(cand.lower() in blob for cand in cands):
+        claim = str(c)
+        cands = _claim_entity_candidates(claim)
+        if (len(cands) == 1 and not re.search(r"\d", _CLAIM_PG_ID_RE.sub("", claim))
+                and re.search(r"не присутствует|нет в|отсутствует|выдуман|без опоры|"
+                              r"not (?:present|found|in)|missing|absent|fabricated", claim, re.I)
+                and re.search(r"(?<!\w)" + re.escape(cands[0]) + r"(?!\w)", blob, re.I)):
             suppressed.append(c)
         else:
             kept.append(c)
@@ -313,7 +308,7 @@ def _valid_verdict(obj: object) -> bool:
         if not isinstance(items, list) or not all(
                 isinstance(item, str) and item.strip() for item in items):
             return False
-    return isinstance(obj.get("summary", ""), str)
+    return isinstance(obj.get("summary"), str) and bool(obj["summary"].strip())
 
 
 def review(answer: str, tool_results_summary: list[dict], *,
@@ -336,6 +331,8 @@ def review(answer: str, tool_results_summary: list[dict], *,
         # Pure no-tool answers (introduction, clarify, out_of_scope) — nothing
         # to verify against.
         return CriticVerdict.trust()
+    if not any(r.get("ok", True) is True for r in tool_results_summary):
+        return CriticVerdict.trust(unavailable=True)
     if intent in _INTENT_SKIP_CRITIC:
         return CriticVerdict(
             verified=True, unsupported_claims=[], missing_caveats=[],
@@ -345,26 +342,12 @@ def review(answer: str, tool_results_summary: list[dict], *,
 
     host = ollama_host or os.environ.get("OLLAMA_HOST", "http://ollama:11434")
     payload_for_critic = _build_payload_for_critic(
-        answer, tool_results_summary, intent)
+        answer, tool_results_summary, intent, compact=False)
 
-    # Sprint 22+ alpha5 — Token Budget Layer. Critic was overflow-prone
-    # on large tool_results just like the renderer (Stan Christie case
-    # had critic clean ⇒ critic also confabulating). Now adaptive
-    # shrink before the request goes to Ollama, plus explicit num_ctx.
+    # A verdict on a prefix is not a verdict on the whole answer. Reserve
+    # the response and template allowance without increasing provider limits.
     from scripts.v2.token_budget import TokenBudget
     budget = TokenBudget(model=model)
-    payload_for_critic, shrink_report = budget.shrink_to_fit(payload_for_critic)
-    if shrink_report.actions:
-        log.info("critic shrink applied: %s (initial=%d → final=%d, "
-                 "util=%d%%)",
-                 shrink_report.actions, shrink_report.initial_tokens,
-                 shrink_report.final_tokens,
-                 shrink_report.utilization_pct())
-    if not shrink_report.fits:
-        log.warning("critic payload over budget after ladder: "
-                    "est=%d, budget=%d (still attempting)",
-                    shrink_report.final_tokens, shrink_report.budget)
-
     messages = [
         {"role": "system", "content": _CRITIC_PROMPT},
         {"role": "user", "content": "Контекст:\n```json\n"
@@ -372,12 +355,21 @@ def review(answer: str, tool_results_summary: list[dict], *,
                                                  ensure_ascii=False, default=str)
                                     + "\n```"},
     ]
+    visible_tokens = 1200
+    estimated = sum(budget.estimate(m["content"]) for m in messages) + 96
+    if estimated + visible_tokens + budget.headroom > budget.ctx:
+        log.info("critic context exhausted: estimated=%d, ctx=%d", estimated, budget.ctx)
+        return CriticVerdict(
+            verified=True, unsupported_claims=[], missing_caveats=[],
+            status="inconclusive", summary="Insufficient context for complete review",
+        )
     body = {
         "model": model,
         "messages": messages,
         "stream": False,
         "keep_alive": -1,
-        "options": {"temperature": 0.1, "num_ctx": budget.ctx},
+        "options": {"temperature": 0.1, "num_ctx": budget.ctx,
+                    "num_predict": visible_tokens},
         "think": False,
         "format": "json",
     }
@@ -385,7 +377,7 @@ def review(answer: str, tool_results_summary: list[dict], *,
         resp = requests.post(f"{host}/api/chat", json=body,
                              timeout=CRITIC_TIMEOUT_S)
         resp.raise_for_status()
-        body = resp.json()
+        body = response_body(resp)
         if not isinstance(body, dict):
             raise ValueError("invalid critic envelope")
     except (requests.exceptions.RequestException, ValueError, RecursionError) as e:
@@ -413,17 +405,11 @@ def review(answer: str, tool_results_summary: list[dict], *,
 
     unsupported = parsed["unsupported_claims"]
     caveats = parsed["missing_caveats"]
-    # B119 (R-28) — deterministic evidence check against the FULL
-    # records before any flag reaches the user: a claim naming an
-    # entity that IS in tool data is a critic false-positive («волки-
-    # волки» on Pride and Prejudice, smoke 2.7.8 S1–S3), not a catch.
+    # Check simple absence claims against the full records.
     unsupported, evidence_suppressed = filter_claims_with_data_evidence(
         unsupported, tool_results_summary)
     if evidence_suppressed:
-        log.info("critic: %d claim(s) suppressed — named entities found "
-                 "in tool data: %r",
-                 len(evidence_suppressed),
-                 [str(c)[:120] for c in evidence_suppressed])
+        log.info("critic: %d absence claim(s) suppressed", len(evidence_suppressed))
     # Sanity guard: when the critic flags >= MAX_FLAGS items, it's almost
     # certainly confused (the renderer just pulled rows from a table, every
     # number is "unsupported" from a strict perspective). Trust the answer

@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from typing import Pattern
 
 from scripts.v2.patterns.registry import (
-    BOOK_POPULARITY_RE, BOOK_SIGNATURE_POS_RE, READING_LEVEL_RE, WORD_TREND_RE,
+    BOOK_ORIGIN_RE, BOOK_POPULARITY_RE, BOOK_SIGNATURE_POS_RE, READING_LEVEL_RE, WORD_TREND_RE,
 )
 
 
@@ -1158,6 +1158,7 @@ RULES: list[tuple[Pattern[str], str, float]] = [
     (_re(r"archaic|old[- ]fashioned|outdated\s+words"), "book_archaic", 0.92),
 
     # ===== book_recommendation =====
+    (BOOK_ORIGIN_RE, "book_recommendation", 0.92),
     (_re(r"подойд[уё]т\w*|recommend|посоветуй|что\s+почитать|what\s+to\s+read"),
      "book_recommendation", 0.55),
     (_re(r"(подойд[уё]т|recommend|посоветуй|что\s+почитать)\b"

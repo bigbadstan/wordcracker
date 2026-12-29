@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Literal
 
 from scripts.v2.patterns.registry import (
-    BOOK_COUNT_RE, EXPLICIT_TEXT_LANGUAGE_RE, LANGUAGE_ONLY_RE,
+    BOOK_COUNT_RE, BOOK_LANGUAGE_RE, EXPLICIT_TEXT_LANGUAGE_RE, LANGUAGE_ONLY_RE,
 )
 
 
@@ -530,6 +530,7 @@ COUNTRY_ALIASES: dict[str, str] = {
     "русск": "RU", "russian": "RU", "russia": "RU",
     "французск": "FR", "french": "FR", "франция": "FR",
     "немецк": "DE", "german": "DE", "germany": "DE",
+    "испанск": "ES", "spanish": "ES", "итальянск": "IT", "italian": "IT",
 }
 
 
@@ -1289,7 +1290,7 @@ def _find_country(text: str) -> str | None:
     Cyrillic stems (русск, немецк, ...) still substring-match because they
     cover natural Russian morphology (немецк-ий/-ого/-ому/-ом/-их/-ие).
     """
-    s = LANGUAGE_ONLY_RE.sub(" ", EXPLICIT_TEXT_LANGUAGE_RE.sub(" ", text)).lower()
+    s = LANGUAGE_ONLY_RE.sub(" ", EXPLICIT_TEXT_LANGUAGE_RE.sub(" ", BOOK_LANGUAGE_RE.sub(" ", text))).lower()
     for k, v in COUNTRY_ALIASES.items():
         # Cyrillic / non-ASCII stem → keep substring match (covers Russian
         # declensions: русск-ий, русск-ого, etc.)
@@ -1615,7 +1616,11 @@ def extract(text: str) -> Entities:
     # word regex hijacked. Q19 «"Alice's Adventures in Wonderland"» used to
     # yield word="alice"; we want None so the planner picks a default.
     if word and book_title and word.lower() in book_title.lower():
-        word = None
+        # The quoted span may be the edition, while the search term is
+        # unquoted («примеры слова blood в “Дракуле”»).
+        word = _find_word(_WORD_QUOTED.sub(" ", text))
+        if word and word in book_title.lower():
+            word = None
 
     # Sprint 19+ — capture long quoted passage for attribution. Stan
     # 2026-05-19: «угадай автора отрывка "the fog came pouring in..."»
@@ -1809,7 +1814,7 @@ def _find_lang_hint(text: str) -> str | None:
     if not text:
         return None
     # An explicit language beats the nationality of an author mentioned first.
-    explicit = EXPLICIT_TEXT_LANGUAGE_RE.search(text)
+    explicit = EXPLICIT_TEXT_LANGUAGE_RE.search(text) or BOOK_LANGUAGE_RE.search(text)
     if explicit:
         return explicit.lastgroup
     for pat, lang in _LANG_HINT_PATTERNS:

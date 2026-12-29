@@ -44,8 +44,18 @@ from rag_tools import (
 # import so this works loaded as `scripts.learning_tools` or bare.
 try:
     from scripts.keyness import keyness, sort_key_for, MIN_LL_DEFAULT
+    from scripts.v2.llm_response import final_text, json_object, model_profile, prompt_key, response_body
+    from scripts.v2.word_annotations import (
+        _LEXICAL_FIELDS, _atomic_word_json, _save_word_dict as _merge_word_dict,
+        _valid_annotation,
+    )
 except ImportError:  # pragma: no cover — bare-name fallback
     from keyness import keyness, sort_key_for, MIN_LL_DEFAULT
+    from v2.llm_response import final_text, json_object, model_profile, prompt_key, response_body
+    from v2.word_annotations import (
+        _LEXICAL_FIELDS, _atomic_word_json, _save_word_dict as _merge_word_dict,
+        _valid_annotation,
+    )
 
 # Spaced-repetition band-pass presets, anchored to corpus_count quantiles
 LEVELS = {
@@ -90,8 +100,7 @@ def _load_word_dict() -> dict:
 
 
 def _save_word_dict(d: dict) -> None:
-    WORD_DICT_PATH.write_text(json.dumps(d, ensure_ascii=False, indent=2),
-                              encoding="utf-8")
+    _merge_word_dict(WORD_DICT_PATH, d)
 
 
 # ============================ helper: per-book NER cache ============================
@@ -757,68 +766,87 @@ Return JSON ONLY, no other text. Keys:
 def enrich_word(word: str, contexts: list[str] | None = None,
                 target_lang: str = "ru", lemma_hint: str = "",
                 pos_hint: str = "", force_refresh: bool = False) -> dict:
-    """LLM-enrich a single word. Result cached on disk by (word, target_lang)."""
+    """Enrich a word without mixing senses across books or parts of speech."""
     t0 = time.perf_counter()
-    key = f"{word.lower()}|{target_lang}"
-    cache = _load_word_dict()
-    if not force_refresh and key in cache:
-        cached = cache[key]
-        cached["_cached"] = True
-        cached["_lookup_ms"] = round((time.perf_counter()-t0)*1000, 1)
-        return cached
-
-    ctx_block = "\n".join(f"- {c}" for c in (contexts or [])[:3]) or "(no contexts provided)"
+    if (not all(isinstance(v, str) for v in (word, target_lang, lemma_hint, pos_hint))
+            or not word.strip() or not target_lang.strip()
+            or "|" in word or "|" in target_lang):
+        return {"error": "invalid word or language hints"}
+    if contexts is not None and (not isinstance(contexts, list)
+                                 or not all(isinstance(c, str) for c in contexts)):
+        return {"error": "contexts must be a list of strings"}
+    word, target_lang = word.strip(), target_lang.strip()
+    lemma_hint, pos_hint = lemma_hint.strip(), pos_hint.strip()
+    contexts = [c.strip() for c in contexts or [] if c.strip()][:3]
+    ctx_block = "\n".join(f"- {c}" for c in contexts) or "(no contexts provided)"
     prompt = ENRICH_PROMPT.format(
         word=word, lemma=lemma_hint or word, pos=pos_hint or "?",
         contexts=ctx_block, target_lang=target_lang,
     )
-    # Model resolves from env so this utility call rides the same warm
-    # model as planner/critic/rag_v2 (WC_LLM_MODEL=wordcracker:v2 in prod)
-    # instead of cold-loading a second qwen3:14b and contending for VRAM.
-    # wordcracker:v2 bakes an operator persona SYSTEM block; format=json
-    # already pins structure, but we override `system` to a narrow lexical
-    # annotator so the persona can't bleed into field values. (S-P1)
     _model = os.environ.get("WC_LLM_MODEL", "qwen3:14b")
+    key = f"{word.lower()}|{target_lang}"
+    context_path = None
+    # Bulk proper-noun/archaism jobs pass contexts=[""], lemma_hint=word.
+    # Those are generic entries consumed by offline exports and filters.
+    # A named profile isolates even context-free entries from the legacy
+    # offline dictionary, whose keys have no model or template revision.
+    if model_profile() or contexts or pos_hint or (lemma_hint and lemma_hint != word):
+        digest = prompt_key(_model, prompt, host=OLLAMA_HOST)
+        context_path = (WORD_DICT_PATH.parent / "word_contexts" /
+                        digest[:2] / f"{digest}.json")
+    allowed = _LEXICAL_FIELDS | {f"translation_{target_lang}", "proper_noun", "archaic"}
+    if not force_refresh:
+        if context_path is None:
+            cache = _load_word_dict()
+            cached = cache.get(key) if isinstance(cache, dict) else None
+        else:
+            try:
+                cached = json.loads(context_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, RecursionError):
+                cached = None
+        if _valid_annotation(cached, word, target_lang):
+            # Old entries may carry model-private fields or instructions.
+            cached = {k: v for k, v in cached.items() if k in allowed}
+            return {**cached, "_cached": True,
+                    "_lookup_ms": round((time.perf_counter()-t0)*1000, 1)}
+
     payload = {
         "model": _model,
         "system": "You are a lexical annotation engine. Output only JSON.",
         "prompt": prompt, "stream": False,
-        # keep_alive=-1 (hold), consistent with the rest of the v2 stack
-        # (renderer/critic/planner/llm_intent/_maybe_translate all use -1);
-        # "5m" let the idle timer evict the shared wordcracker:v2 runner. (S-P2)
         "keep_alive": -1, "format": "json",
-        # num_ctx MUST match the renderer's TokenBudget(model).ctx so the
-        # shared wordcracker:v2 runner isn't rebuilt on a ctx flip (S-P2).
         "options": {"temperature": 0.2, "num_ctx": get_model_ctx(_model)},
         "think": False,
     }
     try:
         resp = requests.post(f"{OLLAMA_HOST}/api/generate", json=payload, timeout=90)
         resp.raise_for_status()
-        _body = resp.json()
+        _body = response_body(resp)
         try:
             from scripts.v2.observability import log_llm_latency
             log_llm_latency("enrich_word", _model, get_model_ctx(_model), _body)
         except Exception:
             pass
-        raw = (_body.get("response") or "").strip()
-        # Qwen sometimes wraps json in ```; strip
-        if raw.startswith("```"):
-            raw = raw.strip("`")
-            if raw.startswith("json"):
-                raw = raw[4:]
-        parsed = json.loads(raw)
-    except json.JSONDecodeError as e:
-        return {"error": "LLM returned invalid JSON", "raw": raw[:300], "details": str(e)}
-    except Exception as e:
-        return {"error": "enrich_word failed", "details": str(e)}
-
+        parsed = json_object(final_text(_body, generate=True))
+    except (requests.RequestException, ValueError, RecursionError):
+        return {"error": "enrich_word failed"}
+    if not _valid_annotation(parsed, word, target_lang):
+        return {"error": "LLM returned an incomplete or invalid word annotation"}
+    # Exclude unexpected fields (including model-generated render directives
+    # and etymology) before publishing or persisting a fresh annotation.
+    parsed = {k: v for k, v in parsed.items() if k in allowed}
+    parsed["word"] = word
+    if parsed.get("proper_noun"):
+        parsed["archaic"] = False
+    try:
+        if context_path is None:
+            _save_word_dict({key: dict(parsed)})
+        else:
+            _atomic_word_json(context_path, parsed)
+    except (OSError, ValueError, RecursionError) as e:
+        _log(f"word annotation cache write failed: {e}")
     parsed["_cached"] = False
     parsed["_lookup_ms"] = round((time.perf_counter()-t0)*1000, 1)
-
-    # persist
-    cache[key] = {k: v for k, v in parsed.items() if not k.startswith("_")}
-    _save_word_dict(cache)
     _log(f"enrich_word({word}) done in {time.perf_counter()-t0:.2f}s")
     return parsed
 

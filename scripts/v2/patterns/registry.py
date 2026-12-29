@@ -95,17 +95,36 @@ _READ_QUESTION = (
 BOOK_SIGNATURE_POS_RE = re.compile(
     r"\b(?:прилагательн\w+|существительн\w+|глагол\w*|наречи\w*|слова)\s+"
     r"характерны\s+для\s+(?:(?:книги|романа|повести)\s+)?"
-    r"(?:«[^»]+»|\"[^\"]+\"|“[^”]+”)", re.I,
+    r"(?:«[^»]+»|\"[^\"]+\"|“[^”]+”|(?-i:[A-Z][a-z]+(?:\s+(?:[A-Z][a-z]+|of|the|and)){2,}))", re.I,
 )
 READING_LEVEL_RE = re.compile(
     rf"\b{_READ_QUESTION}\b.{{0,65}}\b[abc][12]\b|"
     rf"\b[abc][12]\b.{{0,65}}\b{_READ_QUESTION}\b|"
+    r"\b(?:книги|романы)\s+(?:на\s+\w+(?:\s+языке)?\s+)?"
+    r"(?:подойдут\s+)?для\s+(?:уровн\w+\s+)?[abc][12]\b|"
     r"\b(?:книги|романы|книг)\s+\w+\s+(?:авторов|писателей)\s+"
     r"(?:для|на|с)\s+(?:уровн\w+\s+)?[abc][12]\b", re.I,
 )
 READING_CORRECTION_RE = re.compile(
     r"^\s*(?:(?:не|нет)[,\s]+)?(?:именно|только|лучше)\s+"
-    r"(?:книг[иу]|роман[ыа]?|произведения)\b", re.I,
+    r"(?:книг[иу]|роман[ыа]?|произведения)\b|"
+    r"^\s*(?:а\s+)?(?:теперь|сейчас|now)\s+(?:(?:для|for)\s+)?"
+    r"(?:[abc][12]|(?:только\s+)?\w+ских(?:\s+авторов)?)\s*[.!?]*\s*$", re.I,
+)
+POS_CORRECTION_RE = re.compile(
+    r"^\s*(?:а\s+)?(?:теперь\s+)?(?:прилагательные|существительные|глаголы|наречия)"
+    r"\s*[.!?]*\s*$", re.I,
+)
+BOOK_LANGUAGE_RE = re.compile(
+    r"\b(?:(?P<en>английск\w+|english)|(?P<ru>русск\w+|russian)|"
+    r"(?P<fr>французск\w+|french)|(?P<de>немецк\w+|german)|"
+    r"(?P<es>испанск\w+|spanish)|(?P<it>итальянск\w+|italian))"
+    r"\s+(?:книг\w*|роман\w*|books?|novels?)\b", re.I,
+)
+BOOK_ORIGIN_RE = re.compile(
+    rf"{BOOK_LANGUAGE_RE.pattern}\s+(?:by\s+)?"
+    r"(?:\w+ск\w+|русских|british|american|english|french|russian|german|spanish|italian)"
+    r"\s+(?:авторов|писателей|authors?|writers?)\b", re.I,
 )
 LANGUAGE_ONLY_RE = re.compile(
     r"\b(?:(?:[abc][12]|уровень|учу|изучаю|изучения|на|по)\s+"
@@ -126,7 +145,7 @@ BOOK_COUNT_RE = re.compile(
     r"(?:(?:самые|самых)\s+)?(?:(?:популярн|скачиваем)\w*\s+)?книг(?:и)?\b", re.I,
 )
 WORD_TREND_RE = re.compile(
-    r"\bчастота\s+слова\b.{1,30}\bпо\s+(?:годам|эпохам|периодам)\b|"
+    r"\bчастота\s+слова\b.{1,30}\bпо\s+(?:годам|десятилетиям|эпохам|периодам)\b|"
     r"\b(?:(?:из)?менял[аи]сь|(?:из)?менил[аи]сь|меняется|динамик[ау])\s+"
     r"частот[аыу]\s+слова\b|"
     r"\bfrequency\s+of\s+(?:the\s+)?word\b.{1,45}\b"
@@ -176,6 +195,9 @@ PATTERNS: dict[str, CompiledPattern] = {
             ("book_signature_pos", BOOK_SIGNATURE_POS_RE),
             ("reading_level", READING_LEVEL_RE),
             ("reading_correction", READING_CORRECTION_RE),
+            ("pos_correction", POS_CORRECTION_RE),
+            ("book_language", BOOK_LANGUAGE_RE),
+            ("book_origin", BOOK_ORIGIN_RE),
             ("language_only", LANGUAGE_ONLY_RE),
             ("explicit_text_language", EXPLICIT_TEXT_LANGUAGE_RE),
             ("book_popularity", BOOK_POPULARITY_RE),

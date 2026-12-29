@@ -53,7 +53,9 @@ from typing import Any, Optional
 
 import requests
 
-from scripts.v2.llm_response import final_text, json_object, prompt_key
+from scripts.v2.llm_response import (
+    final_text, json_object, prior_excerpt, prompt_key, response_body,
+)
 from scripts.v2.planner import plan_spec
 from scripts.v2.planner.plan_spec import (
     PlanSpec,
@@ -201,7 +203,7 @@ def plan_query(text: str, *,
     if prior_user or prior_assistant:
         ctx_parts: list[str] = []
         if prior_user:
-            ctx_parts.append(f"Previous user message: {prior_user[:300]}")
+            ctx_parts.append(f"Previous user message: {prior_excerpt(prior_user, 300)}")
         if prior_assistant:
             ctx_parts.append(
                 f"Previous assistant response (truncated):\n"
@@ -211,7 +213,8 @@ def plan_query(text: str, *,
 
     # Hash the exact prompt, including the summarized assistant table.
     # Store private copies: the executor can mutate nested step arguments.
-    key = prompt_key(LLM_PLANNER_MODEL, user_msg)
+    key = prompt_key(LLM_PLANNER_MODEL, user_msg, host=OLLAMA_HOST, history=history,
+                     output_format=orch_format(PLANNER_SCHEMA))
     with _LOCK:
         cached = _CACHE.get(key)
         if cached is not None:
@@ -235,8 +238,7 @@ def plan_query(text: str, *,
 
         parsed = _parse_json(raw_text)
         if parsed is None:
-            log.warning("llm_planner attempt %d: could not parse JSON: %.200s",
-                        attempt, raw_text)
+            log.warning("llm_planner attempt %d: could not parse JSON", attempt)
             retry_hint = ("\n\n[retry] Your previous response was not valid "
                           "JSON. Output strict JSON only, no markdown fences "
                           "or prose.")
@@ -371,7 +373,7 @@ def _call_ollama(user_msg: str) -> str:
                            json=payload,
                            timeout=LLM_PLANNER_TIMEOUT)
         r.raise_for_status()
-        resp = r.json()
+        resp = response_body(r)
         try:
             from scripts.v2.observability import log_llm_latency
             log_llm_latency("llm_planner", payload.get("model"),
@@ -406,9 +408,24 @@ def _parse_json(text: str) -> Optional[dict]:
         return None
     if steps and (clarify or "").strip():
         return None
+    if obj.get("expected_cost", "medium") not in ("cheap", "medium", "heavy"):
+        return None
+    for field in ("intent_hint", "intent", "rationale", "render_hint"):
+        if obj.get(field) is not None and not isinstance(obj[field], str):
+            return None
+    next_steps = obj.get("next_steps", [])
+    if not isinstance(next_steps, list) or not all(isinstance(s, str) for s in next_steps):
+        return None
     for step in steps:
         if not isinstance(step, dict):
             return None
+        for key, alias in (("id", "step_id"), ("tool", "tool_name"),
+                           ("args", "arguments"), ("needs", "depends_on")):
+            if key in step and alias in step:
+                return None
+        for key in ("id", "step_id", "tool", "tool_name", "rationale"):
+            if key in step and not isinstance(step[key], str):
+                return None
         for key in ("args", "arguments"):
             if key in step and not isinstance(step[key], dict):
                 return None

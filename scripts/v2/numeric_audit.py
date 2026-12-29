@@ -98,6 +98,9 @@ class NumericMismatch:
     # NB: `nearest_in_data` is NOT a truth — it's a diagnostic
     # «closest number» and must never be substituted.
     repair_value: float | None = None
+    # Only for exact keyed counts. Never search the entire answer for
+    # identical digits when a different row may legitimately contain them.
+    span: tuple[int, int] | None = None
 
 
 @dataclass
@@ -410,6 +413,80 @@ def _is_year_like(value: float, context: str,
     return True
 
 
+# Bind exact counts to an explicit subject and metric. Aggregates, ranks,
+# ratios, shares and unlabelled columns still use the ordinary audit.
+_IDENTITIES = {"pg id": "id", "pg_id": "id", "id": "id", "title": "title",
+               "название": "title", "слово": "word", "word": "word"}
+_COUNTS = {"downloads": "downloads", "скачивания": "downloads",
+           "в книге": "book_count", "in book": "book_count",
+           "у автора": "author_count", "by author": "author_count",
+           "в корпусе": "corpus_count", "in corpus": "corpus_count"}
+_EDITION_CLAIM = re.compile(
+    r"\b(PG\d+)\s*[:—–-]\s*(\d{1,15})\s+(?:скачивани[яей]|downloads?)\b", re.I)
+
+
+def _keyed_counts(answer: str, records: list[dict]) -> list[NumericMismatch]:
+    index = {}
+    for record in records:
+        if not isinstance(record, dict) or record.get("ok") is False:
+            continue
+        data = record.get("data")
+        rows = data.get("top") if isinstance(data, dict) else None
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            for key in ("id", "word", "title"):
+                value = row.get(key)
+                if not isinstance(value, str) or not value.strip():
+                    continue
+                for field_name in set(_COUNTS.values()):
+                    count = row.get(field_name)
+                    if type(count) is int and 0 <= count < 10**15:
+                        index.setdefault((key, value.strip().casefold(), field_name), set()).add(count)
+    if not index:
+        return []
+    issues = []
+
+    def check(keys, metric, start, end):
+        values = set()
+        for key, label in keys:
+            values.update(index.get((key, label.casefold(), metric), ()))
+        digits = answer[start:end]
+        if len(values) != 1 or not re.fullmatch(r"\d{1,15}", digits):
+            return
+        expected = values.pop()
+        if int(digits) != expected:
+            issues.append(NumericMismatch(float(digits), digits,
+                answer[max(0, start - 25):end + 25], repair_value=float(expected),
+                span=(start, end)))
+
+    header = []
+    for line in re.finditer(r"(?m)^.*$", answer):
+        text = line.group().strip()
+        if not (text.startswith("|") and text.endswith("|")):
+            header = []
+            for m in _EDITION_CLAIM.finditer(line.group()):
+                check([("id", m[1])], "downloads",
+                      line.start() + m.start(2), line.start() + m.end(2))
+            continue
+        cells = list(re.finditer(r"(?<=\|)([^|]*)(?=\|)", line.group()))
+        labels = [c[1].strip().strip("*\x60").strip() for c in cells]
+        if not header:
+            header = [label.casefold() for label in labels]
+            continue
+        if len(cells) != len(header) or r"\|" in text:
+            continue
+        keys = [(_IDENTITIES[h], label) for h, label in zip(header, labels) if h in _IDENTITIES]
+        for h, c, label in zip(header, cells, labels):
+            if h not in _COUNTS or not label:
+                continue
+            start = line.start() + c.start(1) + c[1].index(label)
+            check(keys, _COUNTS[h], start, start + len(label))
+    return issues
+
+
 # ----- Audit entry point -----
 
 def audit_numbers(
@@ -487,6 +564,7 @@ def audit_numbers(
     report = AuditReport(numbers_checked=len(extracted),
                          mismatches=list(count_report.mismatches))
     seen_values: set[float] = {m.value for m in report.mismatches}
+    report.mismatches.extend(_keyed_counts(answer, records))
     for value, formatted, context in extracted:
         if value < min_value:
             continue
@@ -600,7 +678,7 @@ def _audit_count_claims(answer: str, records: Iterable[dict]) -> AuditReport:
             nearest_in_data=ret,
             nearest_distance_pct=abs(claimed - ret) / max(claimed, 1) * 100,
             # WP2b — top_returned IS the truth for a count claim.
-            repair_value=ret,
+            repair_value=ret if len(returned_set) == 1 else None,
         ))
         if len(rep.mismatches) >= 3:
             break
@@ -753,7 +831,18 @@ def repair_with_audit(answer: str, report: AuditReport) -> str:
     repaired = answer
     notes: list[str] = []
     leftovers: list[NumericMismatch] = []
+    scoped = [m for m in report.mismatches if m.span is not None]
+    for m in sorted(scoped, key=lambda item: item.span[0], reverse=True):
+        start, end = m.span
+        if repaired[start:end] != m.formatted or m.repair_value is None:
+            leftovers.append(m)
+            continue
+        repaired = repaired[:start] + _fmt_num(m.repair_value) + repaired[end:]
+    if len(scoped) > len(leftovers):
+        notes.append(f"По исходным строкам исправлено значений — {len(scoped) - len(leftovers)}.")
     for m in report.mismatches:
+        if m.span is not None:
+            continue
         if (m.repair_value is not None and m.formatted
                 and m.formatted in repaired):
             old_n, new_n = _fmt_num(m.value), _fmt_num(m.repair_value)

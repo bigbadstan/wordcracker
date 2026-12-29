@@ -72,7 +72,7 @@ RENDER_PROMPT = """Тебя зовут {name}. Ты — литературный
     - **Тем более запрещено** придумывать третье число, которого нет ни в data, ни в запросе пользователя (Stan-class hallucination 2026-05-19: user request=100, data top_returned=19, renderer написал «50» — ни одно из них).
     - **АБСОЛЮТНО ЗАПРЕЩЕНО противоречие «таблица из N строк ↔ возвращено 0 / X слов» где X≠N.** Stan 2026-05-20: renderer показал таблицу из 30 прилагательных и при этом написал в footer «было возвращено 0 слов, хотя запрашивалось 30». Это абсурдный self-contradiction. Если ты построил таблицу — count = len(table rows). НИКАКИХ «возвращено 0» в footer когда таблица не пустая. Если таблица пустая — пиши «список пустой / не найдено» и не строй таблицу вовсе.
     - Если хочешь упомянуть оба числа для прозрачности — формулируй явно: «запросил 100, после фильтра имён собственных / OOV-токенов осталось 19». Это окей и часто полезно.
-    - Numeric audit и critic в любом случае поймают расхождение — но это пост-фактум, и пользователь уже прочитал кривой ответ. Лучше написать правду сразу.
+    - Проверка чисел может пропустить расхождение. Сверь значение с нужной строкой и метрикой.
 
 15. **Метрики — направление и интерпретация ВСЕГДА из tool data, не из общих знаний.** Если в data есть поле `metric_explanations` — используй его описание direction/scale/interpret буквально, не выдумывай. Базовые правила направления (Stan Round 11 B2 hard-block — renderer писал обратное про Burrows Delta):
     - **Burrows Delta** — это РАССТОЯНИЕ стилометрическое. **LOWER value = MORE similar style** (ближе по стилю). НИКОГДА не пиши «чем выше delta, тем сильнее влияние» — это неверно. Stevenson 0.4385 ближе к Doyle чем Twain 0.6021.
@@ -1046,6 +1046,23 @@ def _has_useful_data(r: ToolResult) -> bool:
     return bool(data)
 
 
+def _executed_results(results: list[ToolResult]) -> list[ToolResult]:
+    """Keep rank placeholders in the plan, but never count them as calls."""
+    return [r for r in results if not any(w.code == "inject_shortfall" for w in r.warnings)]
+
+
+def _public_tool_summary(result: ToolResult) -> str:
+    """A failed tool can carry a backend exception, path or request body."""
+    if result.ok:
+        return result.to_llm_string(max_chars=240)
+    return {
+        "timeout": "Время ожидания истекло.",
+        "not_found": "Данные не найдены.",
+        "invalid_args": "Нужно уточнить параметры запроса.",
+        "rate_limited": "Сервис перегружен.",
+    }.get(result.error.type if result.error else None, "Не удалось получить данные.")
+
+
 def _dispatch_render(
     question: str,
     plan: plan_mod.QueryPlan,
@@ -1133,6 +1150,10 @@ def _review_render(answer, results, intent, host, render_meta):
         answer = critic_mod.annotate_answer(answer, verdict)
     report = audit_mod.audit_numbers(answer, records, intent=intent)
     answer = audit_mod.repair_with_audit(answer, report)
+    if report.has_issues() and verdict.public_verified is True:
+        # The critic reviewed the pre-repair answer. It cannot certify the
+        # replacement, and the original contradicted the numeric evidence.
+        verdict.status = "inconclusive"
     return answer, verdict, report, op, shown
 
 
@@ -1204,8 +1225,8 @@ def ask(
     # When flag is off, the rules path continues exactly as before.
     v4_followup_used = False
     v4_followup_report = None
-    if (history and history_mod._looks_like_followup(question)
-            and not history_mod._reading_correction(question, history)):
+    correction = history_mod.scope_correction(question, history)
+    if history and not correction and history_mod._looks_like_followup(question):
         try:
             from scripts.v2.planner import llm_planner as _llmp
         except ImportError:
@@ -1312,10 +1333,10 @@ def ask(
         entities = history_mod.merge_with_history(entities, history, question)
         # Follow-up intent inference: if the user's phrasing implies a specific
         # intent (e.g. «приведи примеры» → word_contexts), override clarify so
-        # the planner can route to a real tool. Only kicks in for clarify-class
-        # responses so explicit intents still win.
-        if intent.label == "clarify":
-            inferred = history_mod.infer_followup_intent(question, history)
+        # the planner can route to a real tool. A scoped change like
+        # «Теперь B2» also takes precedence over the bare-level rule.
+        if correction or intent.label == "clarify":
+            inferred = correction[0] if correction else history_mod.infer_followup_intent(question, history)
             if inferred:
                 intent = int_mod.IntentMatch(label=inferred, confidence=0.75,
                                              matched_pattern="followup-inferred")
@@ -1554,11 +1575,12 @@ def ask(
     answer, verdict, audit_report, op_report, cvs_report = _review_render(
         answer, rr.results, intent.label, ollama_host, render_meta)
 
+    executed = _executed_results(rr.results)
     tool_calls = [
         {"name": r.tool, "args": r.query,
-         "result_summary": r.to_llm_string(max_chars=240),
+         "result_summary": _public_tool_summary(r),
          "ok": r.ok, "runtime_ms": r.runtime_ms}
-        for r in rr.results
+        for r in executed
     ]
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
     obs_mod.log_request({
@@ -1569,7 +1591,7 @@ def ask(
         "tool_calls": [
             {"name": r.tool, "runtime_ms": r.runtime_ms,
              "ok": r.ok, "cache_hit": r.cache_hit}
-            for r in rr.results
+            for r in executed
         ],
         "total_elapsed_ms": elapsed_ms,
         "critic_verified": verdict.public_verified,
@@ -1620,7 +1642,7 @@ def ask(
     return {
         "answer": answer,
         "tool_calls": tool_calls,
-        "iterations": len(rr.results),
+        "iterations": len(executed),
         "critic": {
             "verified": verdict.public_verified, "status": verdict.status,
             "source": _render_source(intent.label, render_meta),
@@ -1689,8 +1711,8 @@ def ask_stream(
     # only difference is event emission order.
     v4_followup_used = False
     v4_followup_report = None
-    if (history and history_mod._looks_like_followup(question)
-            and not history_mod._reading_correction(question, history)):
+    correction = history_mod.scope_correction(question, history)
+    if history and not correction and history_mod._looks_like_followup(question):
         try:
             from scripts.v2.planner import llm_planner as _llmp
         except ImportError:
@@ -1738,8 +1760,10 @@ def ask_stream(
                         tr = ev.result
                         yield {"event": "tool_result", "name": ev.tool,
                                "ms": tr.runtime_ms, "ok": tr.ok,
-                               "summary": tr.to_llm_string(max_chars=240),
+                               "optional": ev.optional, "summary": _public_tool_summary(tr),
                                **({"_result": tr} if stream_render else {})}
+                    elif ev.kind == "budget_exceeded":
+                        yield {"event": "budget_exceeded"}
             elif pres is not None and pres.clarify:
                 # Sprint 22+ Round 12 Q11/Q12: v3 rules fallback before
                 # accepting v4 clarify. Same logic as the non-stream path.
@@ -1800,8 +1824,8 @@ def ask_stream(
         intent = int_mod.classify(question)
         entities = ent_mod.extract(question)
         entities = history_mod.merge_with_history(entities, history, question)
-        if intent.label == "clarify":
-            inferred = history_mod.infer_followup_intent(question, history)
+        if correction or intent.label == "clarify":
+            inferred = correction[0] if correction else history_mod.infer_followup_intent(question, history)
             if inferred:
                 intent = int_mod.IntentMatch(label=inferred, confidence=0.75,
                                              matched_pattern="followup-inferred")
@@ -1893,8 +1917,10 @@ def ask_stream(
                         tr = ev.result
                         yield {"event": "tool_result", "name": ev.tool,
                                "ms": tr.runtime_ms, "ok": tr.ok,
-                               "summary": tr.to_llm_string(max_chars=240),
+                               "optional": ev.optional, "summary": _public_tool_summary(tr),
                                **({"_result": tr} if stream_render else {})}
+                    elif ev.kind == "budget_exceeded":
+                        yield {"event": "budget_exceeded"}
             elif pres is not None and pres.clarify:
                 plan.clarify_question = pres.clarify
                 v4_planner_report = pres
@@ -1999,13 +2025,14 @@ def ask_stream(
             results.append(tr)
             yield {"event": "tool_result", "name": step.tool,
                    "ms": tr.runtime_ms, "ok": tr.ok,
-                   "summary": tr.to_llm_string(max_chars=240),
+                   "optional": step.optional, "summary": _public_tool_summary(tr),
                    **({"_result": tr} if stream_render else {})}
             if not tr.ok and not step.optional:
                 break
 
     # Renderer
     render_meta: dict = {}
+    executed = _executed_results(results)
     if skip_render:
         # S6 data_only — raw tables straight to the client, no LLM render
         # pass, no critic/audit (nothing to review). Saves a full qwen3
@@ -2019,7 +2046,7 @@ def ask_stream(
             "tool_calls": [
                 {"name": r.tool, "runtime_ms": r.runtime_ms,
                  "ok": r.ok, "cache_hit": r.cache_hit}
-                for r in results
+                for r in executed
             ],
             "total_elapsed_ms": int((time.perf_counter() - t0) * 1000),
             "answer_truncated": "",
@@ -2031,9 +2058,9 @@ def ask_stream(
         yield {"event": "answer", "text": ""}
         yield {"event": "done", "tool_calls":
                [{"name": r.tool, "args": r.query, "ok": r.ok,
-                 "result_summary": r.to_llm_string(max_chars=240)}
-                for r in results],
-               "iterations": len(results),
+                 "result_summary": _public_tool_summary(r)}
+                for r in executed],
+               "iterations": len(executed),
                "elapsed_sec": round(time.perf_counter() - t0, 2),
                "intent": intent.label}
         return
@@ -2128,7 +2155,7 @@ def ask_stream(
         "tool_calls": [
             {"name": r.tool, "runtime_ms": r.runtime_ms,
              "ok": r.ok, "cache_hit": r.cache_hit}
-            for r in results
+            for r in executed
         ],
         "total_elapsed_ms": elapsed_ms,
         "critic_verified": verdict.public_verified,
@@ -2179,9 +2206,9 @@ def ask_stream(
     yield {"event": "answer", "text": answer}
     yield {"event": "done", "tool_calls":
            [{"name": r.tool, "args": r.query, "ok": r.ok,
-             "result_summary": r.to_llm_string(max_chars=240)}
-            for r in results],
-           "iterations": len(results),
+             "result_summary": _public_tool_summary(r)}
+            for r in executed],
+           "iterations": len(executed),
            "elapsed_sec": round(time.perf_counter() - t0, 2),
            "intent": intent.label}
 
@@ -2257,7 +2284,7 @@ def _friendly_render_error(err: Exception, results: list[ToolResult]) -> str:
     chat. That IS the «raw JSON in chat» bug Stan reported
     («примеры слова factory» 2026-05-22). The render path is for
     end users, not log inspection. Now: short Russian lead + a tight,
-    tool-aware bullet list (counts / warnings / error.message), with
+    tool-aware bullet list (counts / public error descriptions), with
     NO JSON dump regardless of payload shape.
     """
     short = _short_render_error_message(err)
@@ -2289,11 +2316,7 @@ def _friendly_render_error(err: Exception, results: list[ToolResult]) -> str:
         lines.append("Что произошло по инструментам:")
         lines.append("")
         for r in failed[:5]:
-            reason = (r.error.message if r.error and r.error.message
-                      else "вернулся без данных")
-            # Trim to one short clause; never JSON-dump the details.
-            reason_short = str(reason).strip().splitlines()[0][:200]
-            lines.append(f"- **{r.tool}** — {reason_short}")
+            lines.append(f"- **{r.tool}** — {_public_tool_summary(r)}")
         lines.append("")
     lines.append("Попробуй переформулировать запрос или сузить его.")
     return "\n".join(lines).strip()
@@ -2340,43 +2363,12 @@ _INTRO_PATH = Path(__file__).parent / "intro_text.md"
 def _intro_text() -> str:
     if _INTRO_PATH.exists():
         return _INTRO_PATH.read_text(encoding="utf-8")
-    # Sprint 19+ — meta-question rules route «что за сервис / для кого
-    # / бесплатно / как работает» here. The intro now answers all four
-    # explicitly: what it does, who benefits, pricing, how it works.
     return (
-        f"Меня зовут {ASSISTANT_NAME}. Я **литературный аналитик корпуса "
-        f"Project Gutenberg** — ~55 тыс. книг английской литературы, "
-        f"проиндексированных семантически (ChromaDB) и лексически (FTS5).\n\n"
-        "**Для кого:** исследователи, преподаватели, переводчики, "
-        "редакторы, B2-C1 студенты английского, любители стилометрии. "
-        "Любой кто хочет ответы на вопросы про язык/стиль/частоту/"
-        "эмоции/этимологию в конкретных книгах и у конкретных авторов "
-        "— а не пересказ Википедии.\n\n"
-        "**Бесплатно:** да, это частный исследовательский проект — "
-        "доступ через Basic Auth, без подписок и tracking.\n\n"
-        "**Как работает:** детерминированный pipeline (intent classifier "
-        "→ entity extractor → plan builder → tool router → renderer "
-        "→ critic → numeric audit). Никаких agentic-loop галлюцинаций — "
-        "путь от запроса до ответа предсказуем и читается из логов.\n\n"
-        "**Что умею:**\n\n"
-        "📊 **Стилометрия:** фирменные слова автора (`affinity_by_author`), "
-        "сравнение авторов, биграммы, лексическая разнообразность, "
-        "Burrows Delta attribution и influences.\n\n"
-        "📚 **Книги:** уровень сложности (Flesch+CEFR), архаизмы, "
-        "эмоциональный профиль, фирменные слова книги, кто похожие — "
-        "по жанру / стилю / теме.\n\n"
-        "🔤 **Слова:** контексты, collocates с PMI/NPMI/Dice, "
-        "timeline по эпохам, polysemy, этимология через Wiktionary.\n\n"
-        "🎓 **Изучение:** vocab B1/B2/C1/rare, enrichment с переводом, "
-        "Anki / Markdown / JSON export.\n\n"
-        "🌐 **Корпус:** прогресс индексации, топ-авторы, топ-книги, "
-        "семантический поиск книг по теме.\n\n"
-        "**Примеры запросов:**\n"
-        "• «характерные прилагательные в \"The Picture of Dorian Gray\"»\n"
-        "• «эмоциональный профиль Frankenstein»\n"
-        "• «найди книгу про викторианский Лондон»\n"
-        "• «угадай автора отрывка \"the fog came pouring in...\"»\n"
-        "• «20 слов B2 из Pride and Prejudice»\n\n"
-        "Спрашивай в свободной форме — поймаю смысл и подскажу как "
-        "лучше сформулировать если интент непонятен."
+        f"Я {ASSISTANT_NAME}. Помогаю исследовать книги из **Project Gutenberg**. "
+        "Можно сравнить лексику авторов, найти слово в тексте, посмотреть частоты "
+        "или подобрать книгу по примерному уровню английского.\n\n"
+        "Например, спросите «Какие прилагательные характерны для Дориана Грея?» "
+        "или «Покажи примеры слова blood в Дракуле».\n\n"
+        "Результаты зависят от доступных изданий и разметки. "
+        "Оценка сложности и пояснения модели могут быть неточными."
     )

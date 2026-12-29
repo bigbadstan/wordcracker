@@ -31,8 +31,12 @@ from pathlib import Path
 import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from rag_tools import TOOLS_SPEC as _BASE_TOOLS_SPEC, TOOL_DISPATCH as _BASE_DISPATCH
+from rag_tools import TOOLS_SPEC as _BASE_TOOLS_SPEC, TOOL_DISPATCH as _BASE_DISPATCH, get_model_ctx
 from learning_tools import LEARNING_TOOLS_SPEC, LEARNING_TOOL_DISPATCH
+try:
+    from scripts.v2.llm_response import completed, response_body, strict_loads, visible_parts
+except ImportError:  # bare script invocation
+    from v2.llm_response import completed, response_body, strict_loads, visible_parts
 
 TOOLS_SPEC    = _BASE_TOOLS_SPEC + LEARNING_TOOLS_SPEC
 TOOL_DISPATCH = {**_BASE_DISPATCH, **LEARNING_TOOL_DISPATCH}
@@ -170,19 +174,43 @@ def _call_chat(messages: list, model: str, ollama_host: str,
         "tools":      TOOLS_SPEC,
         "stream":     False,
         "keep_alive": keep_alive,
-        "options":    {"temperature": temperature},
+        "options":    {"temperature": temperature, "num_ctx": get_model_ctx(model)},
         "think":      False,
     }
     resp = requests.post(f"{ollama_host}/api/chat", json=payload, timeout=eff)
     resp.raise_for_status()
-    _body = resp.json()
+    _body = response_body(resp)
     try:
         from scripts.v2.observability import log_llm_latency
         log_llm_latency("agent", model,
                         payload.get("options", {}).get("num_ctx"), _body)
     except Exception:
         pass
-    return _body
+    if not completed(_body) or not isinstance(_body.get("message"), dict):
+        raise ValueError("incomplete generation")
+    message = _body["message"]
+    raw = message.get("content")
+    if raw is not None and not isinstance(raw, str):
+        raise ValueError("invalid assistant content")
+    text = "".join(visible_parts([raw or ""])).strip()
+    calls = message.get("tool_calls") or []
+    if not isinstance(calls, list) or (not text and not calls):
+        raise ValueError("invalid assistant message")
+    # Validate the whole batch before executing any call. A damaged JSON
+    # argument must not silently turn a scoped query into an unfiltered one.
+    clean_calls = []
+    for call in calls:
+        fn = call.get("function") if isinstance(call, dict) else None
+        if (not isinstance(fn, dict) or not isinstance(fn.get("name"), str)
+                or not fn["name"].strip()):
+            raise ValueError("invalid tool call")
+        args = fn.get("arguments", {})
+        if isinstance(args, str):
+            args = strict_loads(args)
+        if not isinstance(args, dict):
+            raise ValueError("invalid tool arguments")
+        clean_calls.append({**call, "function": {**fn, "arguments": args}})
+    return {"message": {"content": text, "tool_calls": clean_calls}}
 
 
 def _execute_tool(name: str, args: dict) -> dict:
@@ -193,10 +221,10 @@ def _execute_tool(name: str, args: dict) -> dict:
                 "available": list(TOOL_DISPATCH)}
     try:
         return fn(**(args or {}))
-    except TypeError as e:
-        return {"error": "bad arguments", "details": str(e), "got": args}
-    except Exception as e:
-        return {"error": "tool raised", "details": str(e)}
+    except TypeError:
+        return {"error": "bad arguments"}
+    except Exception:
+        return {"error": "tool raised"}
 
 
 def ask(
@@ -231,9 +259,9 @@ def ask(
         _log(f"iteration {iteration}: calling {model}", verbose)
         try:
             data = _call_chat(messages, model, ollama_host, temperature, keep_alive)
-        except requests.exceptions.RequestException as e:
+        except (requests.RequestException, ValueError, RecursionError):
             return {
-                "answer": f"[ERROR] Ollama request failed: {e}",
+                "answer": "", "error": "generation_failed",
                 "tool_calls": tool_trace, "iterations": iteration,
                 "model": model, "elapsed_sec": round(time.perf_counter() - t_start, 2),
             }
@@ -263,15 +291,7 @@ def ask(
         for tc in tool_calls:
             fn_call = tc.get("function") or {}
             name    = fn_call.get("name", "")
-            raw_args = fn_call.get("arguments", {})
-            # Ollama / Qwen3 returns args as dict; some builds give a JSON string. Handle both.
-            if isinstance(raw_args, str):
-                try:
-                    args = json.loads(raw_args)
-                except json.JSONDecodeError:
-                    args = {}
-            else:
-                args = raw_args or {}
+            args = fn_call["arguments"]
             _log(f"  tool_call → {name}({args})", verbose)
 
             result = _execute_tool(name, args)
@@ -288,7 +308,7 @@ def ask(
     # Hit max_iterations without a final content answer
     elapsed = round(time.perf_counter() - t_start, 2)
     return {
-        "answer": (content or "[max_iterations exhausted]"),
+        "answer": "", "error": "max_iterations_exhausted",
         "tool_calls":  tool_trace,
         "iterations":  max_iterations,
         "model":       model,
@@ -330,8 +350,8 @@ def ask_stream(
         yield {"event": "iter", "n": iteration}
         try:
             data = _call_chat(messages, model, ollama_host, temperature, keep_alive)
-        except requests.exceptions.RequestException as e:
-            yield {"event": "error", "message": f"Ollama request failed: {e}"}
+        except (requests.RequestException, ValueError, RecursionError):
+            yield {"event": "error", "message": "generation_failed"}
             return
 
         msg = data.get("message", {}) or {}
@@ -353,14 +373,7 @@ def ask_stream(
         for tc in tool_calls:
             fn_call = tc.get("function") or {}
             name    = fn_call.get("name", "")
-            raw_args = fn_call.get("arguments", {})
-            if isinstance(raw_args, str):
-                try:
-                    args = json.loads(raw_args)
-                except json.JSONDecodeError:
-                    args = {}
-            else:
-                args = raw_args or {}
+            args = fn_call["arguments"]
             yield {"event": "tool_call", "name": name, "args": args}
 
             t_tool = time.perf_counter()
@@ -372,9 +385,7 @@ def ask_stream(
             messages.append({"role": "tool",
                              "content": json.dumps(result, ensure_ascii=False, default=str)})
 
-    yield {"event": "answer", "text": content or "[max_iterations exhausted]"}
-    yield {"event": "done", "tool_calls": tool_trace, "iterations": max_iterations,
-           "elapsed_sec": round(time.perf_counter() - t_start, 2)}
+    yield {"event": "error", "message": "max_iterations_exhausted"}
 
 
 def main():
@@ -394,7 +405,11 @@ def main():
 
     if args.json:
         print(json.dumps(res, indent=2, ensure_ascii=False, default=str))
+        if res.get("error"):
+            raise SystemExit(1)
         return
+    if res.get("error"):
+        raise SystemExit(res["error"])
 
     print(res["answer"])
     if res["tool_calls"]:

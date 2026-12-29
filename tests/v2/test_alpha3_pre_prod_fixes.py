@@ -530,9 +530,9 @@ class CacheKey_WrapperVersionInvalidation(unittest.TestCase):
         `test_wrapper_version_format_invariant` below, so format drift
         is caught regardless of which alpha touched the wrapper."""
         from scripts.v2.tool_registry import REGISTRY
-        # alpha4 + E22 (lang-on-query side of hybrid_search)
+        # RRF now keeps the winning chunk and filters before taking top k.
         self.assertEqual(REGISTRY["hybrid_search"].wrapper_version,
-                          "v6-e22-lang-query-fix")
+                          "v7-rrf-scope")
         # B100 title enrichment in lexical_search
         self.assertEqual(REGISTRY["lexical_search"].wrapper_version, "v2-titles")
         # W-14 follow-up (Phase 5 P2, 2026-05-24) — META blocklist

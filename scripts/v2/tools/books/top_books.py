@@ -56,8 +56,13 @@ def top_books_by_country(country: str, top: int = 20, lang: str = "en",
                                f"Нет данных о привязке авторов к стране {cc}.",
                                query=query)
     books = _select_books(author_regex or ".*", lang=lang, country=cc).copy()
-    books["downloads"] = pd.to_numeric(books["downloads"], errors="coerce").fillna(0)
-    ranked = books.sort_values(["downloads", "id"], ascending=[False, True]).head(top)
+    books["downloads"] = pd.to_numeric(books["downloads"], errors="coerce")
+    # Missing downloads are unknown, not zero. Repeated geo/catalogue
+    # rows for one edition must not occupy multiple places in the pool.
+    books = books[books["id"].fillna("").str.fullmatch(r"PG[0-9]+")
+                  & books["downloads"].between(0, 2**63 - 1)]
+    books = books.sort_values(["downloads", "id"], ascending=[False, True]).drop_duplicates("id")
+    ranked = books.head(top)
     rows = [
         {"id": row.id, "title": row.title, "author": row.author,
          "downloads": int(row.downloads)}

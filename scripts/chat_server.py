@@ -251,7 +251,7 @@ PAGE = r"""<!doctype html>
 <div id=onboarding-overlay style="display:none;">
   <div id=onboarding-card>
     <h2>Привет, я Словоёб</h2>
-    <p>Литературный аналитик корпуса Project Gutenberg — <b>~55 000 английских книг</b>, проиндексированных семантически (ChromaDB) и лексически (FTS5).</p>
+    <p>Помогаю искать и сравнивать книги из корпуса Project Gutenberg по смыслу и по словам.</p>
     <p>Что умею:</p>
     <div class=feat>Стилометрия: фирменные слова автора, сравнение, кто на кого похож</div>
     <div class=feat>Книги: уровень сложности, архаизмы, эмоциональный профиль</div>
@@ -285,6 +285,7 @@ PAGE = r"""<!doctype html>
 <form id=f>
   <textarea id=q placeholder="Ctrl+Enter — отправить" autofocus></textarea>
   <button id=send>send</button>
+  <button id=cancel type=button hidden>Стоп</button>
 </form>
 <div id=stats-footer>
   <span class=stat-key>queries:</span><span id=stat-total class=stat-val>—</span>
@@ -295,16 +296,26 @@ PAGE = r"""<!doctype html>
   <span class=stat-key id=stat-window>last 256 reqs</span>
 </div>
 
-<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/markdown-it@15.2.2/dist/browser/markdown-it.umd.min.js"
+        integrity="sha384-K4ueYKd4VOZxiQUemn/SRdg25iLyQSuNqBWsLdFa9pA5w6zZWGJvQNhknS/LGSjZ"
+        crossorigin="anonymous" referrerpolicy="no-referrer"></script>
 <script>
 const log = document.getElementById('log');
 const q   = document.getElementById('q');
 const send = document.getElementById('send');
+const cancel = document.getElementById('cancel');
+let activeRequest = null;
+cancel.onclick = () => activeRequest?.abort();
+const markdown = window.markdownit?.({html: false}).disable('image');
+function renderAnswer(element, text) {
+  if (markdown) element.innerHTML = markdown.render(text);
+  else element.textContent = text;
+}
 const HKEY = 'wordcracker_chat_history_v1';
 // Keep a larger local transcript, but measure each wire request in UTF-8
 // bytes including the question and all JSON escapes. Drop whole old turns.
 const HIST_MAX_BYTES = 200 * 1024;
-const HIST_MAX_TURNS = 30;
+const HIST_MAX_TURNS = 50;
 const REQUEST_LIMIT = 64 * 1024;
 function chatPayload(question, history) {
   const turns = history.slice(-HIST_MAX_TURNS);
@@ -317,8 +328,16 @@ function chatPayload(question, history) {
   return body;
 }
 
+// Reading shared storage on every send could inject another tab's turns.
+let transcript = [];
+try {
+  const saved = JSON.parse(localStorage.getItem(HKEY));
+  if (Array.isArray(saved)) transcript = saved.filter(m =>
+    (m?.role === 'assistant' || m?.role === 'user') && typeof m.content === 'string'
+  );
+} catch { /* empty transcript */ }
 function loadHistory() {
-  try { return JSON.parse(localStorage.getItem(HKEY)) || []; } catch { return []; }
+  return transcript.slice();
 }
 function _serialize(h) { return JSON.stringify(h); }
 function saveHistory(h) {
@@ -334,6 +353,7 @@ function saveHistory(h) {
     clipped = clipped.slice(2);  // drop oldest user+assistant pair
     serialized = _serialize(clipped);
   }
+  transcript = clipped;
   try {
     localStorage.setItem(HKEY, serialized);
   } catch (e) {
@@ -347,6 +367,8 @@ function saveHistory(h) {
 }
 function clearHistory() {
   if (confirm('Очистить историю?')) {
+    activeRequest?.abort();
+    transcript = [];
     localStorage.removeItem(HKEY);
     log.innerHTML = '';
     document.getElementById('suggestions').classList.remove('force-show');
@@ -378,7 +400,7 @@ function render(role, text, extras) {
   const div = document.createElement('div');
   div.className = 'msg ' + role;
   if (role === 'assistant') {
-    div.innerHTML = marked.parse(text || '');
+    renderAnswer(div, text);
     if (extras) {
       const meta = document.createElement('div');
       meta.className = 'meta-row';
@@ -431,6 +453,12 @@ async function submit(text) {
 
   send.disabled = true;
   send.textContent = '…';
+  cancel.hidden = false;
+  const request = new AbortController();
+  activeRequest = request;
+  let timedOut = false;
+  const timeout = setTimeout(() => { timedOut = true; request.abort(); }, 180000);
+  let reader;
 
   // create a live-status block we update as SSE events arrive
   const live = document.createElement('div');
@@ -459,24 +487,28 @@ async function submit(text) {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: chatPayload(text, history.slice(0, -1)),
+      signal: request.signal,
     });
     if (!r.ok || !r.body) throw new Error('HTTP ' + r.status);
-    const reader = r.body.getReader();
-    const decoder = new TextDecoder();
+    reader = r.body.getReader();
+    const decoder = new TextDecoder('utf-8', {fatal: true});
     let buffer = '';
     let answerText = '';
     let final, streamError;
 
-    while (true) {
+    while (!final) {
       const {done, value} = await reader.read();
+      request.signal.throwIfAborted();
       if (done) break;
       buffer = (buffer + decoder.decode(value, {stream:true})).replace(/\r\n/g, '\n');
       // SSE messages: lines of "data: <json>\n\n"
       let idx;
       while ((idx = buffer.indexOf('\n\n')) !== -1) {
         const raw = buffer.slice(0, idx); buffer = buffer.slice(idx+2);
-        const line = raw.startsWith('data: ') ? raw.slice(6) : raw;
-        let ev; try { ev = JSON.parse(line); } catch { continue; }
+        if (raw.startsWith(':')) continue;
+        if (!raw.startsWith('data:')) throw new Error('Invalid event');
+        const ev = JSON.parse(raw.slice(5));
+        if (!ev || typeof ev.event !== 'string') throw new Error('Invalid event');
         switch (ev.event) {
           case 'start':
             status.querySelector('.think').textContent = 'думаю';
@@ -528,21 +560,22 @@ async function submit(text) {
             break;
           case 'done':
             final = ev;
+            if (ev.stop_reason && ev.stop_reason !== 'complete') streamError = true;
             break;
           case 'error':
-            // The server can still send an authoritative fallback and done.
-            streamError = ev.message || 'Ошибка обработки запроса';
+            streamError = true;
             break;
         }
+        if (final) break;
       }
     }
 
-    if (!final || !answerText.trim()) {
-      throw new Error(streamError || 'Ответ прерван. Попробуй ещё раз.');
+    if (!final || typeof answerText !== 'string' || !answerText.trim()) {
+      throw new Error('Missing final answer');
     }
     // upgrade the live block to the proper assistant bubble
     clearInterval(timer);
-    live.innerHTML = marked.parse(answerText || '');
+    renderAnswer(live, answerText);
 
     // Sprint 10 badges row: engine / intent / critic / copy button.
     const badges = document.createElement('div');
@@ -555,15 +588,18 @@ async function submit(text) {
       b.className = 'badge intent'; b.textContent = 'intent: ' + intentLabel;
       badges.appendChild(b);
     }
-    if (criticInfo) {
+    if (criticInfo && !streamError) {
       const b = document.createElement('span');
-      const clean = criticInfo.verified === true && !criticInfo.issues_flagged;
+      const clean = criticInfo.status === 'checked' && criticInfo.verified === true && !criticInfo.issues_flagged;
       const exact = criticInfo.source === 'evidence';
-      b.className = 'badge critic ' + (clean || exact ? 'ok' : 'warn');
+      b.className = 'badge critic ' + (clean && !criticInfo.issues_flagged ? 'ok' : 'warn');
       b.title = criticInfo.summary || '';
       b.textContent = criticInfo.issues_flagged ? '⚠ Есть замечания'
-        : clean ? '✓ Проверено' : exact ? 'Таблица из данных корпуса'
+        : clean ? '✓ Проверено'
+        : criticInfo.status === 'checked' ? 'Ответ не подтверждён'
         : criticInfo.status === 'unavailable' ? 'Проверка недоступна'
+        : criticInfo.status === 'inconclusive' ? 'Проверка не дала однозначного результата'
+        : exact ? 'Таблица из данных корпуса'
         : 'Без дополнительной проверки';
       badges.appendChild(b);
     }
@@ -669,16 +705,27 @@ async function submit(text) {
     if (!streamError) {
       history.push({role: 'assistant', content: answerText});
       saveHistory(history);
+    } else {
+      renderError('Ответ неполный и не добавлен в историю.', text);
     }
     log.scrollTop = log.scrollHeight;
     // v2.5: refresh the footer immediately so user sees the new
     // count/avg without waiting for the next 10s tick.
     refreshStats();
-  } catch (e) {
-    clearInterval(timer);
+  } catch {
+    const visible = live.isConnected;
     live.remove();
-    renderError('Stream error: ' + e.message, text);
+    if (visible) renderError(timedOut ? 'Истекло время ожидания.'
+      : request.signal.aborted ? 'Запрос отменён.' : 'Ответ прерван.', text);
   } finally {
+    clearInterval(timer);
+    clearTimeout(timeout);
+    if (reader) {
+      reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
+    activeRequest = null;
+    cancel.hidden = true;
     send.disabled = false;
     send.textContent = 'send';
     q.focus();
@@ -969,9 +1016,9 @@ class Handler(BaseHTTPRequestHandler):
                 "/admin/bad_answers?"):
             try:
                 from scripts.v2.feedback import list_recent
-            except ImportError as e:
+            except ImportError:
                 return self._send(500,
-                                  json.dumps({"error": f"feedback unavailable: {e}"}),
+                                  json.dumps({"error": "feedback unavailable"}),
                                   "application/json")
             # Parse query string ?limit=N&days=N
             limit = 200
@@ -991,9 +1038,9 @@ class Handler(BaseHTTPRequestHandler):
                     pass
             try:
                 records = list_recent(days_back=days, limit=limit)
-            except Exception as e:
+            except Exception:
                 return self._send(500,
-                                  json.dumps({"error": str(e)}),
+                                  json.dumps({"error": "feedback unavailable"}),
                                   "application/json")
             return self._send(200,
                               json.dumps({"count": len(records),
@@ -1060,6 +1107,9 @@ class Handler(BaseHTTPRequestHandler):
 
         threading.Thread(target=_producer, daemon=True).start()
 
+        saw_answer = False
+        failed = False
+        budget_exceeded = False
         try:
             while True:
                 try:
@@ -1077,46 +1127,50 @@ class Handler(BaseHTTPRequestHandler):
                         return
                     continue
                 if ev is SENTINEL:
-                    break
+                    raise EOFError("pipeline ended without done")
                 if isinstance(ev, dict) and "_producer_error" in ev:
                     raise ev["_producer_error"]
+                kind = ev.get("event")
+                if kind in ("thinking", "reasoning", "reasoning_content"):
+                    continue
+                if kind == "answer":
+                    saw_answer = isinstance(ev.get("text"), str) and bool(ev["text"].strip())
+                elif kind == "error":
+                    failed = True
+                    ev = {"event": "error", "kind": "pipeline",
+                          "message": "Не удалось завершить запрос."}
+                elif kind == "budget_exceeded":
+                    budget_exceeded = True
+                elif kind == "tool_result" and not ev.get("ok") and ev.get("optional") is not True:
+                    failed = True
+                elif kind == "done":
+                    if not saw_answer:
+                        raise EOFError("pipeline ended without an answer")
+                    if failed or budget_exceeded:
+                        ev = {**ev, "stop_reason": "tool_error" if failed else "max_iterations"}
                 line = "data: " + json.dumps(ev, ensure_ascii=False, default=str) + "\n\n"
                 try:
                     self.wfile.write(line.encode("utf-8"))
                     self.wfile.flush()
+                    if kind == "done":
+                        return
                 except (BrokenPipeError, ConnectionResetError):
                     cancel_event.set()  # S-P2b — signal producer to close socket
                     return  # client gone — stop pumping events
                 except Exception:
                     cancel_event.set()
                     return  # client gone (TLS error, etc.)
-        except Exception as e:
-            # Sprint 21 B104 — soft fix for «network error». Top-level
-            # SSE catch sometimes never makes it to the client (headers
-            # already sent, connection half-closed). Emit a structured
-            # friendly event + an answer-shaped fallback so the UI has
-            # something to show regardless of where in the stream we
-            # died. Each write is wrapped — by the time we get here
-            # the connection may be broken.
+        except Exception:
+            cancel_event.set()
+            # Headers are already sent. End with an explicit failure, never
+            # an answer-shaped fallback that a client might add to history.
             payload = "data: " + json.dumps({
                 "event": "error", "kind": "server",
                 "message": "Сбой сервера. Попробуй ещё раз через минуту.",
             }, ensure_ascii=False) + "\n\n"
             try:
                 self.wfile.write(payload.encode("utf-8"))
-                self.wfile.flush()
-            except Exception:
-                pass
-            # Also emit an answer event with a fallback message so the
-            # client doesn't get stuck on a spinner waiting for `answer`.
-            try:
-                fallback = (
-                    'data: {"event":"answer",'
-                    '"text":"⚠️ Сервер не смог ответить. '
-                    'Попробуй переформулировать запрос или подожди 30 секунд."}\n\n'
-                )
-                self.wfile.write(fallback.encode("utf-8"))
-                self.wfile.write(b'data: {"event":"done"}\n\n')
+                self.wfile.write(b'data: {"event":"done","stop_reason":"tool_error"}\n\n')
                 self.wfile.flush()
             except Exception:
                 pass
@@ -1144,7 +1198,7 @@ class Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(min(length, MAX_PAYLOAD_BYTES))
         try:
             payload = json.loads(raw or b"{}")
-        except json.JSONDecodeError:
+        except (ValueError, UnicodeError, RecursionError):
             return {}, "bad json"
         if not isinstance(payload, dict):
             return {}, "payload must be a JSON object"
@@ -1197,9 +1251,9 @@ class Handler(BaseHTTPRequestHandler):
                                   "application/json")
             try:
                 from scripts.v2.feedback import record_bad_answer
-            except ImportError as e:
+            except ImportError:
                 return self._send(500,
-                                  json.dumps({"error": f"feedback unavailable: {e}"}),
+                                  json.dumps({"error": "feedback unavailable"}),
                                   "application/json")
             try:
                 ip = (self.headers.get("X-Forwarded-For")
@@ -1217,13 +1271,13 @@ class Handler(BaseHTTPRequestHandler):
                     history=payload.get("history") or [],
                     ip=ip,
                 )
-            except ValueError as e:
+            except ValueError:
                 return self._send(400,
-                                  json.dumps({"error": str(e)}),
+                                  json.dumps({"error": "invalid feedback"}),
                                   "application/json")
-            except Exception as e:
+            except Exception:
                 return self._send(500,
-                                  json.dumps({"error": f"flag failed: {e}"}),
+                                  json.dumps({"error": "feedback unavailable"}),
                                   "application/json")
             return self._send(200,
                               json.dumps({"ok": True, "id": rec["id"]},
@@ -1242,10 +1296,10 @@ class Handler(BaseHTTPRequestHandler):
         t0 = time.time()
         try:
             res = ask(question, history=history)
-        except Exception as e:
-            return self._send(500, json.dumps({"error": f"ask() raised: {e}"}),
+        except Exception:
+            return self._send(500, json.dumps({"error": "request failed"}),
                               "application/json")
-        print(f"[chat:v2] {question[:60]!r} → {res['iterations']} iter, "
+        print(f"[chat:v2] {res['iterations']} iter, "
               f"{len(res['tool_calls'])} call(s), {res['elapsed_sec']}s "
               f"(wall {time.time()-t0:.1f}s)", file=sys.stderr)
         return self._send(200, json.dumps(res, ensure_ascii=False, default=str),
@@ -1354,6 +1408,7 @@ def _warmup():
             "options": {"temperature": 0, "num_ctx": get_model_ctx(_model)},
             "think": False,
         }, timeout=60)
+        _wresp.raise_for_status()
         try:
             from scripts.v2.observability import log_llm_latency
             log_llm_latency("warmup", _model, get_model_ctx(_model),

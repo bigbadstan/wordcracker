@@ -31,8 +31,10 @@ import pandas as pd
 # try/except covers both import styles (loaded as `scripts.rag_tools` and,
 # in legacy paths, bare `rag_tools` with scripts/ on sys.path).
 try:
+    from scripts.v2.llm_response import final_text, response_body
     from scripts.v2.token_budget import get_model_ctx
 except ImportError:  # pragma: no cover — bare-name fallback
+    from v2.llm_response import final_text, response_body
     from v2.token_budget import get_model_ctx
 
 # Keyness statistics — single source of truth (scripts/keyness.py). Same
@@ -388,17 +390,16 @@ def _maybe_translate(query: str) -> str:
             "think": False,
         }, timeout=60)
         resp.raise_for_status()
-        _body = resp.json()
+        _body = response_body(resp)
         try:
             from scripts.v2.observability import log_llm_latency
             log_llm_latency("translate", _model, get_model_ctx(_model), _body)
         except Exception:
             pass
-        translated = (_body.get("response") or "").strip().strip('"').strip()
-        _log(f"translated query: {translated!r}")
+        translated = final_text(_body, generate=True).strip('"').strip()
         return translated or query
-    except Exception as e:
-        _log(f"translation failed: {e}")
+    except Exception:
+        _log("translation failed")
         return query
 
 

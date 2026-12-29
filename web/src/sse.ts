@@ -13,11 +13,11 @@ export function parseFrame(raw: string): SseFrame | null {
     // ":" comments and "id:"/"retry:" fields are ignored.
   }
   if (dataLines.length === 0) return null;
-  try {
-    return { event, data: JSON.parse(dataLines.join("\n")) };
-  } catch {
-    return null; // malformed frame — skip, never kill the stream
+  const data = JSON.parse(dataLines.join("\n"));
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    throw new Error("Invalid event");
   }
+  return { event, data };
 }
 
 /** POST the body, stream the SSE response, invoke onFrame per frame. */
@@ -37,21 +37,28 @@ export async function streamSse(
     throw new Error(`HTTP ${resp.status}`);
   }
   const reader = resp.body.getReader();
-  const decoder = new TextDecoder();
+  const decoder = new TextDecoder("utf-8", { fatal: true });
   let buf = "";
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buf += decoder.decode(value, { stream: true });
+  try {
     for (;;) {
-      const m = FRAME_SPLIT.exec(buf);
-      if (!m) break;
-      const rawFrame = buf.slice(0, m.index);
-      buf = buf.slice(m.index + m[0].length);
-      const frame = parseFrame(rawFrame);
-      if (frame) onFrame(frame);
+      const { done, value } = await reader.read();
+      signal?.throwIfAborted();
+      if (done) throw new Error("Missing terminal event");
+      buf += decoder.decode(value, { stream: true });
+      for (;;) {
+        const m = FRAME_SPLIT.exec(buf);
+        if (!m) break;
+        const rawFrame = buf.slice(0, m.index);
+        buf = buf.slice(m.index + m[0].length);
+        const frame = parseFrame(rawFrame);
+        if (frame) {
+          onFrame(frame);
+          if (frame.event === "done") return;
+        }
+      }
     }
+  } finally {
+    void reader.cancel().catch(() => {});
+    reader.releaseLock();
   }
-  const tail = parseFrame(buf);
-  if (tail) onFrame(tail);
 }

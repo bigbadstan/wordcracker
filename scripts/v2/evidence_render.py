@@ -237,7 +237,7 @@ def _reading(plan: QueryPlan, books: dict[str, list[str]], results: list[ToolRes
     scores = _scores(results, set(books))
     # Rank by ease, preserving download order for ties. Prefer an exact
     # match over a boundary band even when that boundary is easier.
-    ordered = sorted(scores, key=lambda pg: -scores[pg][0])
+    ordered = sorted((pg for pg in books if pg in scores), key=lambda pg: -scores[pg][0])
     if e.exclude_archaic:
         eligible = [pg for pg in ordered if scores[pg][1] != "C2+"]
     else:
@@ -329,10 +329,15 @@ def _ranked_books(plan: QueryPlan, results: list[ToolResult], ru: bool) -> str |
         return "По этим условиям книг не найдено." if ru else "No books matched these filters."
     books = {}
     for row in pool:
-        pg = row["id"]
-        if not pg.startswith("PG") or pg in books:
+        pg = row.get("id") if isinstance(row, dict) else None
+        if not isinstance(pg, str) or not pg.strip() or pg in books:
+            continue
+        if not pg.startswith("PG"):
             return None
         books[pg] = [_label(row["title"]), _label(safe_str(row.get("author"))), _number(row["downloads"])]
+    if not books:
+        return ("Нет книг с подтверждённым идентификатором издания." if ru else
+                "No books had a confirmed edition ID.")
     heading = "Книги по числу скачиваний" if ru else "Books by downloads"
     if learning:
         heading = "Что почитать" if ru else "Reading suggestions"
@@ -340,6 +345,9 @@ def _ranked_books(plan: QueryPlan, results: list[ToolResult], ru: bool) -> str |
         if target:
             heading += " · " + _label(target)
     sections = [f"### {heading} · {_label(d['lang'])}"]
+    if len(books) < len(pool):
+        sections.append("Повторы и строки без идентификатора издания пропущены." if ru else
+                        "Duplicates and rows without an edition ID were skipped.")
     if learning:
         sections.append(f"Книг в выборке по числу скачиваний — {len(books)}." if ru else
                         f"Books sampled by download rank — {len(books)}.")
@@ -368,6 +376,29 @@ def _ranked_books(plan: QueryPlan, results: list[ToolResult], ru: bool) -> str |
     return "\n\n".join(sections)
 
 
+def _edition_examples(plan: QueryPlan, result: ToolResult, ru: bool) -> str:
+    pg, word = plan.entities.book_id, plan.entities.word
+    unavailable = ("Не удалось подтвердить примеры в указанном издании." if ru else
+                   "Could not verify examples in this edition.")
+    if (not pg or not word or not result.ok or result.warnings or result.tool != "hybrid_search"
+            or result.data_validity == DataValidity.BROKEN or not isinstance(result.data, dict)
+            or any(obj.get("pg_id") != pg or obj.get("query") != word
+                   for obj in (plan.steps[0].args, result.query, result.data))):
+        return unavailable
+    matches = result.data.get("matches", [])
+    if not isinstance(matches, list) or result.data.get("lexical_n") != len(matches):
+        return unavailable
+    if not matches:
+        return (f"В издании {pg} слово «{_label(word)}» не найдено." if ru else
+                f"No occurrences of “{_label(word)}” in {pg}.")
+    if any(not isinstance(m, dict) or m.get("pg_id") != pg or not m.get("snippet")
+           for m in matches):
+        return unavailable
+    title = _label(matches[0].get("title") or pg)
+    header = f"### {title} · {_label(word)}"
+    return "\n\n".join([header, *["> " + _label(m["snippet"]) for m in matches]])
+
+
 def render_evidence(plan: QueryPlan, results: list[ToolResult], *,
                     question: str = "") -> str | None:
     """Return None for unsupported plans and contracts, retaining the normal renderer."""
@@ -376,6 +407,9 @@ def render_evidence(plan: QueryPlan, results: list[ToolResult], *,
         return None
     ru = any("а" <= c <= "я" or c == "ё" for c in text.lower())
     try:
+        if (plan.intent == "word_contexts" and plan.entities.book_id
+                and len(plan.steps) == len(results) == 1 and plan.steps[0].tool == "hybrid_search"):
+            return _edition_examples(plan, results[0], ru)
         if plan.intent in {"learning_books", "book_recommendation", "book_extremum"}:
             return _ranked_books(plan, results, ru)
         return _keyness(plan, results, ru)

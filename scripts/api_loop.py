@@ -3,7 +3,7 @@
 ``stream_answer()`` adapts the v2 pipeline's ``ask_stream()`` events to the
 public SSE contract (plan.md §4 / docs/webapp.md):
 
-    thinking | token | tool_call | tool_result | table | trace | error | done
+    token | tool_call | tool_result | table | trace | error | done
 
 Yields ``{"event": str, "data": dict}``. Invariants:
   - the stream ALWAYS ends with a single ``done`` event (even after
@@ -55,7 +55,7 @@ def stream_answer(question: str, data_only: bool = False,
     saw_error = False
     tool_failed = False
     budget_exceeded = False
-    done_emitted = False
+    saw_answer = False
 
     def _envelope(stop_reason: str) -> dict:
         return {
@@ -85,15 +85,13 @@ def stream_answer(question: str, data_only: bool = False,
     try:
         for ev in inner:
             kind = ev.get("event")
-            if kind == "start":
+            if kind in ("start", "thinking", "reasoning", "reasoning_content"):
                 continue
             if kind == "render_token":
                 streamed_tokens = True
-                answer_md += ev.get("delta") or ""
+                # A draft can be replaced during review. Only 'answer'
+                # may populate the authoritative done envelope.
                 yield _ev("token", {"delta": ev.get("delta") or ""})
-            elif kind == "thinking":
-                yield _ev("thinking", {"delta": ev.get("delta")
-                                       or ev.get("text") or ""})
             elif kind == "tool_call":
                 args = ev.get("args") or {}
                 tool_trace.append({"name": ev.get("name"), "args": args,
@@ -103,7 +101,7 @@ def stream_answer(question: str, data_only: bool = False,
                 name = ev.get("name")
                 ok = bool(ev.get("ok"))
                 elapsed = round((ev.get("ms") or 0) / 1000.0, 3)
-                tool_failed |= not ok
+                tool_failed |= not ok and ev.get("optional") is not True
                 for entry in reversed(tool_trace):
                     if entry["name"] == name and entry["elapsed"] is None:
                         entry["elapsed"] = elapsed
@@ -117,7 +115,11 @@ def stream_answer(question: str, data_only: bool = False,
                         tables.append(table)
                         yield _ev("table", table)
             elif kind == "answer":
-                text = ev.get("text") or ""
+                text = ev.get("text")
+                saw_answer = isinstance(text, str) and (data_only or bool(text.strip()))
+                if not saw_answer:
+                    answer_md = ""
+                    continue
                 answer_md = text  # authoritative (critic/audit annotations)
                 if text and not streamed_tokens:
                     # Non-streamed short-circuits: repeat / clarify /
@@ -125,11 +127,13 @@ def stream_answer(question: str, data_only: bool = False,
                     yield _ev("token", {"delta": text})
             elif kind == "error":
                 saw_error = True
-                yield _ev("error", {"message": ev.get("message")
-                                    or "internal error",
-                                    "kind": ev.get("kind") or "pipeline"})
+                yield _ev("error", {"message": "Не удалось завершить запрос.",
+                                    "kind": "renderer" if ev.get("kind") == "renderer"
+                                    else "pipeline"})
             elif kind == "done":
-                done_emitted = True
+                if not saw_answer and not saw_error:
+                    saw_error = True
+                    yield _ev("error", {"message": "Ответ прерван.", "kind": "pipeline"})
                 yield _ev("done", _envelope(_stop_reason()))
                 return
             elif kind == "budget_exceeded":
@@ -144,20 +148,16 @@ def stream_answer(question: str, data_only: bool = False,
                 yield _ev("trace", {"kind": kind,
                                     **{k: v for k, v in ev.items()
                                        if k != "event" and not k.startswith("_")}})
-        if not done_emitted:
-            # ask_stream returned without a done event (e.g. cancel mid-
-            # pipeline). Keep the contract: the stream ends with done.
-            # A truncated pipeline may have streamed unreviewed fragments.
-            # Keep structured tables, never mark those fragments complete.
-            answer_md = ""
+        # The pipeline returned without a terminal event.
+        answer_md = ""
+        if not saw_error:
             yield _ev("error", {"message": "Ответ прерван.", "kind": "pipeline"})
-            yield _ev("done", _envelope("tool_error"))
+        yield _ev("done", _envelope("tool_error"))
     except GeneratorExit:
         # Client disconnected — abort the in-flight Ollama generation
         # (lands within ~1 token, see plan.md §3.4) and let the inner
         # generator unwind.
         cancel_event.set()
-        inner.close()
         raise
     except Exception:
         log.exception("stream_answer: pipeline failed")
@@ -166,3 +166,5 @@ def stream_answer(question: str, data_only: bool = False,
         yield _ev("error", {"message": "Не удалось завершить запрос.",
                             "kind": "pipeline"})
         yield _ev("done", _envelope("tool_error"))
+    finally:
+        inner.close()

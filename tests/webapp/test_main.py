@@ -144,3 +144,32 @@ class TestStreamAnswerIntegration:
         assert r.status_code == 200
         assert "event: done" in r.text
         assert "stop_reason" in r.text
+
+
+@pytest.mark.parametrize("version", ["2.3", "2.4"])
+def test_disconnect_during_blocking_generate_cancels_before_next_frame(monkeypatch, version):
+    import asyncio
+    import threading
+    import anyio
+
+    started = threading.Event()
+    result = []
+
+    def stream(*args, **kwargs):
+        started.set()
+        result.append(kwargs["cancel_event"].wait(2))
+        yield {"event": "done", "data": {}}
+
+    monkeypatch.setattr(api_loop.rag_v2, "ask_stream", stream)
+
+    async def receive():
+        while not started.is_set():
+            await anyio.sleep(0.01)
+        return {"type": "http.disconnect"}
+
+    async def send(_message):
+        pass
+
+    response = api_main.query(api_main.QueryBody(question="test"))
+    asyncio.run(response({"type": "http", "asgi": {"spec_version": version}}, receive, send))
+    assert result == [True]

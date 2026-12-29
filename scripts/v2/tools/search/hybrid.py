@@ -15,6 +15,8 @@ mentions of "fog". Together they cover both.
 from __future__ import annotations
 
 import logging
+import re
+import sqlite3
 from typing import Any
 
 from scripts.v2.tool_registry import dispatch, tool
@@ -35,10 +37,56 @@ def _rank_map(items: list[dict[str, Any]], key: str = "pg_id") -> dict[str, int]
         pg = it.get(key) if isinstance(it, dict) else None
         if not pg:
             pg = match_id(it)
-        if not pg or pg in out:
+        if not isinstance(pg, str) or not pg.strip() or pg in out:
             continue
         out[pg] = i
     return out
+
+
+def _edition_contexts(query: str, pg_id: str, k: int) -> ToolResult:
+    """Read literal examples from one indexed document.
+
+    FTS5 stores one row per book. A BM25 snippet would only return one
+    passage, and a semantic hit need not contain the word at all.
+    """
+    from scripts.v2 import view_builders as vb
+    from scripts.v2.tools.search.lexical import _connect, _title_lookup
+    from scripts.v2.view_types import DataValidity
+
+    args = {"query": query, "pg_id": pg_id, "k": k}
+    if (not isinstance(pg_id, str) or not re.fullmatch(r"(?:PG|U)[0-9]+", pg_id)
+            or not query.strip() or not 1 <= k <= 50):
+        return ToolResult.fail("hybrid_search", "invalid_args", "Invalid edition query", query=args)
+    db = _connect()
+    if db is None:
+        return ToolResult.fail("hybrid_search", "not_found", "Text index unavailable", query=args)
+    try:
+        row = db.execute("SELECT text FROM documents WHERE id = ?", (pg_id,)).fetchone()
+    except sqlite3.Error:
+        return ToolResult.fail("hybrid_search", "internal", "Could not read edition", query=args)
+    if not row or not row[0].strip():
+        return ToolResult.fail("hybrid_search", "not_found", "Edition unavailable", query=args)
+    meta = _title_lookup().get(pg_id) or {}
+    text = row[0]
+    matches = []
+    end = 0
+    for hit in re.finditer(r"(?<!\w)" + re.escape(query.strip()) + r"(?!\w)", text, re.I):
+        if hit.start() < end:
+            continue
+        start = max(end, hit.start() - 100)
+        end = hit.end() + 100
+        matches.append({"pg_id": pg_id, "snippet": text[start:end].strip(),
+                        "title": meta.get("title") or pg_id, "author": meta.get("author") or ""})
+        if len(matches) == k:
+            break
+    result = ToolResult.success(
+        "hybrid_search", {"query": query, "pg_id": pg_id, "matches": matches,
+                          "lexical_n": len(matches), "semantic_n": 0},
+        coverage=Coverage(books_matched=int(bool(matches)), books_total=1), query=args,
+    )
+    view = vb.build_word_contexts(word=query, contexts=matches, scope_label=meta.get("title") or pg_id)
+    vb.attach_view(result, view, data_validity=DataValidity.OK if matches else DataValidity.EMPTY_EXPECTED)
+    return result
 
 
 @tool(
@@ -56,7 +104,8 @@ def _rank_map(items: list[dict[str, Any]], key: str = "pg_id") -> dict[str, int]
             "query":         {"type": "string"},
             "k":             {"type": "integer", "description": "final top-k (default 12)"},
             "per_retriever": {"type": "integer", "description": "k for each retriever before merge (default 50)"},
-            "author_filter": {"type": "string", "description": "regex passed to semantic_search"},
+            "author_filter": {"type": "string", "description": "author regex on both retrievers"},
+            "pg_id":         {"type": "string", "description": "literal contexts in this edition only"},
             "rerank_with":   {"type": "string", "description": "plugin name from scoring.REGISTRY, e.g. 'bge_reranker' (slow but accurate)"},
             "lang":          {"type": "string", "description": "post-filter matches to books in this ISO-639-1 lang (e.g. 'en'). Stan Round 12 B4."},
         },
@@ -69,12 +118,18 @@ def _rank_map(items: list[dict[str, Any]], key: str = "pg_id") -> dict[str, int]
     # E22 — query-side lang normalization fix (twin of E21 book-side).
     # «english» → «en» via regex, not «eng» via [:3] truncation.
     # Invalidates entries written between E20 and E22 deploys.
-    wrapper_version="v6-e22-lang-query-fix",
+    wrapper_version="v7-rrf-scope",
 )
 def hybrid_search(query: str, k: int = 12, per_retriever: int = 50,
                   author_filter: str | None = None,
                   rerank_with: str | None = None,
-                  lang: str | None = None) -> ToolResult:
+                  lang: str | None = None,
+                  pg_id: str | None = None) -> ToolResult:
+    if pg_id is not None:
+        if lang or author_filter:
+            return ToolResult.fail("hybrid_search", "invalid_args",
+                                   "Edition search cannot be combined with catalogue filters")
+        return _edition_contexts(query, pg_id, k)
     warnings: list[ToolWarning] = []
 
     # Lexical via v2 lexical_search. T5 (2026-05-23): unified `dispatch`
@@ -109,10 +164,13 @@ def hybrid_search(query: str, k: int = 12, per_retriever: int = 50,
     else:
         sem_matches = sem.data.get("results", []) if isinstance(sem.data, dict) else []
         # Semantic results use `metadata.pg_id` shape; normalize.
-        for m in sem_matches:
-            md = m.get("metadata") or {}
-            if "pg_id" not in m and "pg_id" in md:
-                m["pg_id"] = md["pg_id"]
+        # Never mutate the cached retriever response during normalization.
+        sem_matches = [
+            {**m, "pg_id": m["metadata"]["pg_id"]}
+            if isinstance(m, dict) and not m.get("pg_id")
+            and isinstance(m.get("metadata"), dict) and m["metadata"].get("pg_id")
+            else m for m in sem_matches
+        ]
 
     if not lex_matches and not sem_matches:
         return ToolResult(
@@ -129,20 +187,22 @@ def hybrid_search(query: str, k: int = 12, per_retriever: int = 50,
     all_ids = set(lex_ranks) | set(sem_ranks)
 
     fused: list[tuple[str, float, dict, dict]] = []
-    by_id_lex = {match_id(m): m for m in lex_matches if m}
-    by_id_sem = {match_id(m): m for m in sem_matches if m}
     for pg in all_ids:
         score = (
             (1 / (K_RRF + lex_ranks[pg]) if pg in lex_ranks else 0.0)
             + (1 / (K_RRF + sem_ranks[pg]) if pg in sem_ranks else 0.0)
         )
-        fused.append((pg, score, by_id_lex.get(pg, {}), by_id_sem.get(pg, {})))
+        # A book may contribute many chunks. Use precisely the row whose
+        # rank earned this score, never the last chunk for the same ID.
+        lm = lex_matches[lex_ranks[pg] - 1] if pg in lex_ranks else {}
+        sm = sem_matches[sem_ranks[pg] - 1] if pg in sem_ranks else {}
+        fused.append((pg, score, lm, sm))
 
-    fused.sort(key=lambda t: t[1], reverse=True)
+    fused.sort(key=lambda t: (-t[1], t[0]))
     # When reranking, keep a wider pool (2k items) so the reranker has
     # room to reorder. Otherwise the cross-encoder is just confirming RRF.
     pool_size = min(len(fused), max(k * 2, 30)) if rerank_with else k
-    top = fused[:pool_size]
+    top = fused if lang or author_filter else fused[:pool_size]
 
     # Sprint 21+ B100 v2 — lazy v1-metadata lookup helper for ultimate
     # title fallback. Used when neither lex nor sem carries title (e.g.
@@ -164,6 +224,10 @@ def hybrid_search(query: str, k: int = 12, per_retriever: int = 50,
         _meta_cache[pid] = entry
         return entry
 
+    try:
+        author_pattern = re.compile(author_filter, re.I) if author_filter else None
+    except re.error:
+        return ToolResult.fail("hybrid_search", "invalid_args", "Invalid author pattern")
     out_matches = []
     for pg, score, lm, sm in top:
         # Sprint 21+ B100 hotfix v2 — title/author come from THREE places,
@@ -189,6 +253,8 @@ def hybrid_search(query: str, k: int = 12, per_retriever: int = 50,
             or lm.get("author")
             or _meta_lookup(pg).get("author")
         )
+        if author_pattern and not author_pattern.search(author or ""):
+            continue
         out_matches.append({
             "pg_id": pg,
             "rrf_score": round(score, 6),
@@ -251,6 +317,7 @@ def hybrid_search(query: str, k: int = 12, per_retriever: int = 50,
             message=f"dropped {lang_dropped} matches not in lang={lang!r}",
         ))
 
+    out_matches = out_matches[:pool_size]
     # Optional cross-encoder rerank — bi-encoder pool → cross-encoder top-k
     rerank_applied: str | None = None
     if rerank_with and out_matches:
@@ -307,7 +374,7 @@ def hybrid_search(query: str, k: int = 12, per_retriever: int = 50,
         coverage=Coverage(books_matched=len(out_matches), books_total=-1),
         warnings=warnings,
         query={"query": query, "k": k, "per_retriever": per_retriever,
-               "author_filter": author_filter, "rerank_with": rerank_with},
+               "author_filter": author_filter, "rerank_with": rerank_with, "lang": lang},
     )
 
     # E16 (2026-05-22) — emit WORD_CONTEXTS view so the renderer can

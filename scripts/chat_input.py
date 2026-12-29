@@ -9,7 +9,8 @@ MAX_QUESTION_CHARS = 4000
 def clean_text(value):
     if not isinstance(value, str):
         return ""
-    return "".join(c for c in value if c in "\n\t" or ord(c) >= 32).strip()
+    return "".join(c for c in value if c in "\n\t" or
+                   (ord(c) >= 32 and not 0xD800 <= ord(c) <= 0xDFFF)).strip()
 
 
 def clean_history(history):
@@ -18,14 +19,18 @@ def clean_history(history):
         return []
     kept = []
     size = 2
-    for item in reversed(history[-MAX_HISTORY_TURNS:]):
+    for item in reversed(history):
+        if len(kept) == MAX_HISTORY_TURNS:
+            break
         if not isinstance(item, dict) or item.get("role") not in ("assistant", "user"):
             continue
         content = clean_text(item.get("content"))
         if not content:
             continue
         turn = {"role": item["role"], "content": content}
-        size += len(json.dumps(turn, ensure_ascii=False).encode("utf-8")) + 2
+        size += len(json.dumps(turn, ensure_ascii=False).encode("utf-8"))
+        if kept:
+            size += 2  # comma and space between JSON array elements
         if size > MAX_HISTORY_BYTES:
             break
         kept.append(turn)

@@ -1,8 +1,11 @@
 """Read the Ollama-compatible NDJSON stream, including reasoning bridges."""
 from __future__ import annotations
 
-import json
 import logging
+
+from scripts.v2.llm_response import (
+    MalformedReasoning, completed, strict_loads, visible_parts,
+)
 
 log = logging.getLogger(__name__)
 
@@ -15,41 +18,6 @@ class RenderCancelled(Exception):
     """The client disconnected while the provider was generating."""
 
 
-def _visible_parts(pieces):
-    """Hide even split inline thinking tags without buffering the answer."""
-    pending = ""
-    thinking = False
-    for piece in pieces:
-        pending += piece
-        while pending:
-            head, lt, tail = pending.partition("<")
-            if head and not thinking:
-                yield head
-            pending = lt + tail
-            if not lt:
-                break
-            if pending.startswith("<think>"):
-                if thinking:
-                    raise RenderStreamError("nested reasoning")
-                thinking = True
-                pending = pending[7:]
-            elif pending.startswith("</think>"):
-                if not thinking:
-                    raise RenderStreamError("unmatched reasoning terminator")
-                thinking = False
-                pending = pending[8:]
-            elif "<think>".startswith(pending) or "</think>".startswith(pending):
-                break
-            else:
-                if not thinking:
-                    yield "<"
-                pending = tail
-    if thinking:
-        raise RenderStreamError("unfinished reasoning")
-    if pending:
-        yield pending
-
-
 def read_render(response, cancel_event, on_delta=None):
     """Require a terminal frame. Never promote a partial table to success."""
     terminal = {}
@@ -60,8 +28,10 @@ def read_render(response, cancel_event, on_delta=None):
                 raise RenderCancelled("client disconnected during render")
             if not raw or not raw.strip():
                 continue
+            if terminal:
+                raise RenderStreamError("data after completion")
             try:
-                frame = json.loads(raw)
+                frame = strict_loads(raw)
             except (ValueError, TypeError, RecursionError) as exc:
                 raise RenderStreamError("invalid stream frame") from exc
             if not isinstance(frame, dict) or frame.get("error"):
@@ -73,6 +43,8 @@ def read_render(response, cancel_event, on_delta=None):
                 raise RenderStreamError("generation stopped early")
             if not isinstance(frame.get("done", False), bool):
                 raise RenderStreamError("invalid completion flag")
+            if frame.get("done") and not completed(frame):
+                raise RenderStreamError("invalid terminal frame")
             message = frame.get("message", {})
             if not isinstance(message, dict):
                 raise RenderStreamError("invalid message")
@@ -83,13 +55,15 @@ def read_render(response, cancel_event, on_delta=None):
                 yield part
             if frame.get("done"):
                 terminal.update(frame)
-                return
-        raise RenderStreamError("missing completion frame")
+        if cancel_event.is_set():
+            raise RenderCancelled("client disconnected during render")
+        if not terminal:
+            raise RenderStreamError("missing completion frame")
 
     parts = []
     try:
         response.raise_for_status()
-        for delta in _visible_parts(pieces()):
+        for delta in visible_parts(pieces()):
             parts.append(delta)
             if on_delta is not None:
                 try:
@@ -97,6 +71,8 @@ def read_render(response, cancel_event, on_delta=None):
                 except Exception:
                     log.exception("render on_delta consumer failed")
                     on_delta = None
+    except MalformedReasoning as exc:
+        raise RenderStreamError(str(exc)) from exc
     finally:
         response.close()
     answer = "".join(parts).strip()

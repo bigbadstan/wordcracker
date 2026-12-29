@@ -13,6 +13,7 @@ from scripts.v2.planner.entities import Entities
 from scripts.v2.planner.builders._common import (
     PlanStep,
     QueryPlan,
+    _need_book,
     _need_word,
     _scope_dict_or_clarify,
     _scope_from,
@@ -20,9 +21,25 @@ from scripts.v2.planner.builders._common import (
 )
 
 
+@_with_copyright_check
 def _plan_word_contexts(e: Entities) -> QueryPlan:
     if not e.word:
         return _need_word(e)
+    if e.book_id or e.book_title:
+        # Never broaden a request for one title to all works by its
+        # author or to the global word card.
+        if not e.book_id or e.multi_book_ids or e.multi_book_titles:
+            clarification = _need_book(e)
+            clarification.authoritative_clarify = True
+            return clarification
+        return QueryPlan(
+            intent="word_contexts", entities=e,
+            steps=[PlanStep(tool="hybrid_search", args={
+                "query": e.word, "pg_id": e.book_id, "k": min(e.top_n or 5, 12),
+            })],
+            expected_cost="cheap",
+            explain=f"exact contexts in {e.book_id}",
+        )
     if e.author_regex:
         # Phase 4 — fan-out invariant. Single primary step + marker;
         # router clones for `multi_author_regex[:3]`. (E5 root cause:
@@ -292,11 +309,12 @@ def _plan_word_timeline(e: Entities) -> QueryPlan:
     # Sprint 18 — multi-word timeline (Round 8 C5). Emit N parallel
     # word_freq_timeline calls; renderer plots them side by side.
     raw = (e.raw_misc or {}).get("raw_text") or ""
+    bucket_years = 10 if "десятилети" in raw_lc or "decade" in raw_lc else 25
     multi_words = _detect_multi_word_timeline(raw, e.word)
     if len(multi_words) > 1:
         steps = [PlanStep(
             tool="word_freq_timeline",
-            args={"word": w, "bucket_years": 25},
+            args={"word": w, "bucket_years": bucket_years},
             optional=(i > 0),  # primary required, secondaries best-effort
         ) for i, w in enumerate(multi_words[:5])]
         return QueryPlan(
@@ -312,13 +330,13 @@ def _plan_word_timeline(e: Entities) -> QueryPlan:
             notes.append(
                 f"Покажи динамику слова в запрошенном интервале "
                 f"{e.year_from or '…'}–{e.year_to or '…'} по доступным "
-                "25-летним периодам. Отметь пересечение границ и фактическую "
+                f"{bucket_years}-летним периодам. Отметь пересечение границ и фактическую "
                 "основу датировки. Не выдумывай годовые значения."
             )
         return QueryPlan(
             intent="word_timeline", entities=e,
             steps=[PlanStep(tool="word_freq_timeline",
-                            args={"word": e.word, "bucket_years": 25})],
+                            args={"word": e.word, "bucket_years": bucket_years})],
             render_notes=notes,
             expected_cost="medium",
             explain=f"word_freq_timeline({e.word})",

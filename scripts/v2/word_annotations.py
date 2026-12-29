@@ -1,8 +1,7 @@
 """Wordcracker v2 lexical annotations in the legacy V1EnrichWord shape.
 
-The v1 bulk/offline API keeps its existing generic dictionary. Online
-requests with a specific sense or part of speech must not read or alter
-that generic entry. Generic v2 updates merge into it atomically.
+Both entry points use the same validated provider in learning_tools.
+These filesystem/schema helpers have no dependency on the corpus tools.
 """
 from __future__ import annotations
 
@@ -10,12 +9,7 @@ import json
 import os
 import tempfile
 import threading
-import time
 from pathlib import Path
-
-import requests
-
-from scripts.v2.llm_response import final_text, json_object, prompt_key
 
 
 def _atomic_word_json(path: Path, data: dict) -> None:
@@ -92,85 +86,5 @@ def enrich_word(word: str, contexts: list[str] | None = None,
                 target_lang: str = "ru", lemma_hint: str = "",
                 pos_hint: str = "", force_refresh: bool = False) -> dict:
     """Enrich a word without mixing senses across books or parts of speech."""
-    from scripts.learning_tools import (
-        ENRICH_PROMPT, OLLAMA_HOST, WORD_DICT_PATH, _load_word_dict, _log, get_model_ctx,
-    )
-
-    t0 = time.perf_counter()
-    if (not all(isinstance(v, str) for v in (word, target_lang, lemma_hint, pos_hint))
-            or not word.strip() or not target_lang.strip()
-            or "|" in word or "|" in target_lang):
-        return {"error": "invalid word or language hints"}
-    if contexts is not None and (not isinstance(contexts, list)
-                                 or not all(isinstance(c, str) for c in contexts)):
-        return {"error": "contexts must be a list of strings"}
-    word, target_lang = word.strip(), target_lang.strip()
-    lemma_hint, pos_hint = lemma_hint.strip(), pos_hint.strip()
-    contexts = [c.strip() for c in contexts or [] if c.strip()][:3]
-    ctx_block = "\n".join(f"- {c}" for c in contexts) or "(no contexts provided)"
-    prompt = ENRICH_PROMPT.format(
-        word=word, lemma=lemma_hint or word, pos=pos_hint or "?",
-        contexts=ctx_block, target_lang=target_lang,
-    )
-    _model = os.environ.get("WC_LLM_MODEL", "qwen3:14b")
-    key = f"{word.lower()}|{target_lang}"
-    context_path = None
-    # Bulk proper-noun/archaism jobs pass contexts=[""], lemma_hint=word.
-    # Those are generic entries consumed by offline exports and filters.
-    if contexts or pos_hint or (lemma_hint and lemma_hint != word):
-        digest = prompt_key(_model, prompt)
-        context_path = (WORD_DICT_PATH.parent / "word_contexts" /
-                        digest[:2] / f"{digest}.json")
-    if not force_refresh:
-        if context_path is None:
-            cache = _load_word_dict()
-            cached = cache.get(key) if isinstance(cache, dict) else None
-        else:
-            try:
-                cached = json.loads(context_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError, RecursionError):
-                cached = None
-        if _valid_annotation(cached, word, target_lang):
-            return {**cached, "_cached": True,
-                    "_lookup_ms": round((time.perf_counter()-t0)*1000, 1)}
-
-    payload = {
-        "model": _model,
-        "system": "You are a lexical annotation engine. Output only JSON.",
-        "prompt": prompt, "stream": False,
-        "keep_alive": -1, "format": "json",
-        "options": {"temperature": 0.2, "num_ctx": get_model_ctx(_model)},
-        "think": False,
-    }
-    try:
-        resp = requests.post(f"{OLLAMA_HOST}/api/generate", json=payload, timeout=90)
-        resp.raise_for_status()
-        _body = resp.json()
-        try:
-            from scripts.v2.observability import log_llm_latency
-            log_llm_latency("enrich_word", _model, get_model_ctx(_model), _body)
-        except Exception:
-            pass
-        parsed = json_object(final_text(_body, generate=True))
-    except (requests.RequestException, ValueError, RecursionError) as e:
-        return {"error": "enrich_word failed", "details": str(e)}
-    if not _valid_annotation(parsed, word, target_lang):
-        return {"error": "LLM returned an incomplete or invalid word annotation"}
-    # Exclude unexpected fields (including model-generated render directives
-    # and etymology) before publishing or persisting a fresh annotation.
-    allowed = _LEXICAL_FIELDS | {f"translation_{target_lang}", "proper_noun", "archaic"}
-    parsed = {k: v for k, v in parsed.items() if k in allowed}
-    parsed["word"] = word
-    if parsed.get("proper_noun"):
-        parsed["archaic"] = False
-    try:
-        if context_path is None:
-            _save_word_dict(WORD_DICT_PATH, {key: dict(parsed)})
-        else:
-            _atomic_word_json(context_path, parsed)
-    except (OSError, ValueError, RecursionError) as e:
-        _log(f"word annotation cache write failed: {e}")
-    parsed["_cached"] = False
-    parsed["_lookup_ms"] = round((time.perf_counter()-t0)*1000, 1)
-    _log(f"enrich_word({word}) done in {time.perf_counter()-t0:.2f}s")
-    return parsed
+    from scripts.learning_tools import enrich_word as annotate
+    return annotate(word, contexts, target_lang, lemma_hint, pos_hint, force_refresh)

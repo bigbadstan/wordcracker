@@ -47,6 +47,7 @@ class StepEvent:
     args: dict | None = None
     result: ToolResult | None = None
     reason: str | None = None  # for step_skip / budget_exceeded
+    optional: bool = False  # step_done, in execution order (may differ from spec order)
 
 
 @dataclass
@@ -108,7 +109,9 @@ def _inject(args: dict, prior_results: list[ToolResult],
         if rank >= 0 and isinstance(rows, list) and rank < len(rows):
             row = rows[rank]
             pg = row.get("id") if isinstance(row, dict) else None
-            if pg:
+            if (isinstance(pg, str) and pg.strip()
+                    and not any(isinstance(r, dict) and r.get("id") == pg
+                                for r in rows[:rank])):
                 out["pg_id"] = pg
                 return out
         return None  # B121 — rank beyond source rows → skip
@@ -291,7 +294,7 @@ def _execute_query_plan(plan: QueryPlan, *, budget=None) -> RouterResult:
         if usage is not None:
             usage.tool_calls_used += 1
         events.append(StepEvent(kind="step_done", step_idx=idx,
-                                tool=step.tool, result=result))
+                                tool=step.tool, result=result, optional=step.optional))
         if not result.ok and not step.optional:
             # Hard fail: stop here. Renderer will surface the error.
             return RouterResult(kind="results", plan=plan,
@@ -410,7 +413,7 @@ def _execute_spec(spec: PlanSpec, *, budget=None) -> RouterResult:
             result.data if (result and result.data is not None) else None
         )
         events.append(StepEvent(kind="step_done", step_idx=idx,
-                                 tool=step.tool, result=result))
+                                 tool=step.tool, result=result, optional=step.optional))
         if not result.ok and not step.optional:
             # Hard-abort ONLY when failure would cascade: there are
             # downstream steps that need this step's output. Otherwise
