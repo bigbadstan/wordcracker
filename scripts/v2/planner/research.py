@@ -50,6 +50,12 @@ def _word_list(values: list) -> list[str]:
     return values
 
 
+def _rank_name(name):
+    # Literal catalogue labels, never expressions or computed distances.
+    return (isinstance(name, str) and 1 <= len(name) <= 100
+            and re.fullmatch(r"[\wÀ-ÿ .(),’'-]+", name) and any(c.isalpha() for c in name))
+
+
 def _read_scope(scope: dict) -> tuple[str, Entities] | None:
     """Restore only declarative filters, never use client-supplied tool args."""
     _require(isinstance(scope, dict))
@@ -59,10 +65,20 @@ def _read_scope(scope: dict) -> tuple[str, Entities] | None:
     label = fields.pop("intent", "")
     _require(isinstance(label, str) and label in _EDITABLE | {"word_timeline"})
     entity = Entities()
+    if "neighbors" in fields:
+        names = fields.pop("neighbors")
+        _require(label == "author_closest" and isinstance(names, list) and 1 <= len(names) <= 30
+                 and all(_rank_name(n) for n in names) and len(names) == len(set(names)))
+        entity.raw_misc["neighbors"] = names
     name = fields.pop("author_name", None)
     if name is not None:
-        _require(isinstance(name, str) and re.fullmatch(r"[\wÀ-ÿ .(),’'-]{1,100}", name)
-                 and "author_label" in fields)
+        _require(_rank_name(name))
+        # A ranked neighbour need not have an alias in the curated lexicon.
+        # Without an alias only a full, anchored literal match is permitted.
+        if "author_label" not in fields:
+            _require(label in ("learning_books", "book_recommendation", "author_vocab")
+                     and "book_id" not in fields)
+            entity.author_regex = _literal_selector(name) + "$"
     for k, v in fields.items():
         if k in _STRING_FIELDS:
             _require(isinstance(v, str) and len(v) <= 200 and re.fullmatch(_STRING_FIELDS[k], v))
@@ -162,7 +178,14 @@ def _scope(plan: QueryPlan, results=()) -> dict:
         r = results[0]
         if not r.ok or r.tool != "author_influences" or not isinstance(r.data, dict):
             return {}
-        return _pivot_scope(e, r.data.get("pivot_author"))
+        scope = _pivot_scope(e, r.data.get("pivot_author"))
+        rows = r.data.get("top")
+        if scope and isinstance(rows, list) and rows:
+            names = [r.get("author") if isinstance(r, dict) else None for r in rows[:30]]
+            if (all(_rank_name(n) for n in names) and len(names) == len(set(names))
+                    and len(json.dumps(names, ensure_ascii=False).encode()) <= 6500):
+                scope["neighbors"] = names
+        return scope
     if (label not in _EDITABLE | {"word_timeline"} or e.multi_author_regex or
             e.multi_book_ids or e.multi_book_titles or e.author_clarify_candidates):
         return {}
@@ -172,9 +195,15 @@ def _scope(plan: QueryPlan, results=()) -> dict:
         return {}
     scope = {"intent": label}
     if e.author_regex and not e.book_id:
-        if AUTHOR_ALIASES.get(e.author_label) != e.author_regex:
+        if not e.author_label and e.author_regex.endswith("$"):
+            name = re.sub(r"\\([ ().'-])", r"\1", e.author_regex[1:-1])
+            if not _rank_name(name) or _literal_selector(name) + "$" != e.author_regex:
+                return {}
+            scope["author_name"] = name
+        elif AUTHOR_ALIASES.get(e.author_label) != e.author_regex:
             scope["author_name"] = re.sub(r"\\([ ().'-])", r"\1", e.author_regex.removeprefix("^"))
-        scope["author_label"] = e.author_label
+        if e.author_label:
+            scope["author_label"] = e.author_label
     for k in (*_STRING_FIELDS, "pos_filter", "top_n", "year_from", "year_to", "exclude_archaic"):
         if k == "word" and label != "word_contexts":
             continue

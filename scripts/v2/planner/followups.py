@@ -11,7 +11,7 @@ from dataclasses import replace
 
 from scripts.v2.lexeme import WORD as _LEXEME
 from .builders._common import PlanStep, QueryPlan
-from .entities import KNOWN_BOOKS, Entities, extract, _LEVEL_RE
+from .entities import KNOWN_BOOKS, Entities, extract, _LEVEL_RE, normalize_cefr
 from scripts.v2.patterns.registry import conflicting_book_languages
 from .history import is_repeat_request
 from .intent import classify
@@ -120,7 +120,7 @@ _LANGUAGE_EDIT = re.compile(r"(?:на \w+(?: языке)?|in [a-z]+)", re.I)
 
 
 def _change(q: str):
-    simple = q.strip(" .?!").casefold()
+    simple = normalize_cefr(q).strip(" .?!").casefold()
     tail = _PREFIX.sub("", simple)
     if m := _COUNT.fullmatch(tail):
         return ("examples" if m[2] else "count"), int(m[1])
@@ -227,7 +227,35 @@ _UNRESOLVED_NAME = re.compile(
     r"|(?i:\b\w+['’]s books\b)")
 _SIGNATURE_FOCUS = re.compile(
     r"\b(?:(?:фирменн|характерн|типичн|любим)\w* (?:слов|лексик)\w*|словарь|лексик[ау]|"
-    r"signature words|distinctive words|vocabulary)\b", re.I)
+    r"слова (?:у (?:него|не[её]) )?характерны|signature words|distinctive words|vocabulary)\b", re.I)
+
+
+_ORDINAL = re.compile(
+    r"\b(?:(перв|втор|трет|четв[её]рт|пят)(?:ого|ьего|ый|ий|ому|ьему|ая|ей|ой)"
+    r"(?! (?:книг|роман|рассказ|глав|издани))|"
+    r"(first|second|third|fourth|fifth) (?:author|writer|one))\b"
+    r"|(?:№|#|(?:автор[ау]?|номер|number|author)\s+)\s*(\d{1,3})\b"
+    r"|\b(\d{1,3})-?(?:го|й|ому) (?:автор|писател)", re.I)
+_RANK = {"перв": 1, "втор": 2, "трет": 3, "четверт": 4, "пят": 5,
+         "first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5}
+
+
+def _ranked_reading(q, e, prev):
+    """Interpret a position in the selected snapshot, not in the latest text."""
+    from .research import _literal_selector
+    matches = list(_ORDINAL.finditer(q))
+    if not matches:
+        return None
+    m = matches[0]
+    rank = int(m[3] or m[4]) if m[3] or m[4] else _RANK[(m[1] or m[2]).lower().replace("ё", "е")]
+    names = prev.raw_misc.get("neighbors", [])
+    if (len(matches) != 1 or not 1 <= rank <= len(names) or e.author_regex or e.multi_author_regex
+            or _RESET.search(q) or _EXCLUSION.search(q)):
+        return _clarify(q, "Уточните одного автора из таблицы по имени или номеру строки.",
+                        "Please select one author by name or row number in the table.")
+    e = replace(e, author_label=None, author_regex=_literal_selector(names[rank - 1]) + "$",
+                top_n=None, author_clarify_candidates=[])
+    return build("learning_books" if e.cefr or e.level else "book_recommendation", e)
 
 
 def author_transition(question, scope):
@@ -251,7 +279,7 @@ def reading_transition(question: str, scope=None, *, transcript=None):
     are not reading constraints. A new explicit author replaces the focus.
     The returned flag controls lineage, including a deliberate topic reset.
     """
-    q = " ".join(question.strip(" .?!").split())
+    q = " ".join(normalize_cefr(question).strip(" .?!").split())
     books, level = _BOOKS.search(q), _LEVEL_RE.search(q)
     related = _FOCUS.search(q) or _SUITABILITY.search(q) or _PLURAL_AUTHOR.search(q)
     if not (books or level or related) or _OTHER_TOPIC.search(q) or conflicting_book_languages(q):
@@ -266,11 +294,12 @@ def reading_transition(question: str, scope=None, *, transcript=None):
     focused = bool(prev and prev.author_regex and not prev.book_id)
     if not (level and (books or related) or focused and (books or level or related)):
         return None
-    if (not level and not related and not re.fullmatch(
+    ranked = label == "author_closest" and _ORDINAL.search(q)
+    if (not level and not related and not ranked and not re.fullmatch(
             r"(?:(?:и|а|теперь|посоветуй|покажи|какие|что|and|which|what|show|me) )*"
             r"(?:книги|романы|рассказы|почитать|читать|books|novels|to read)", q, re.I)):
         return None
-    if not books and not related and not re.fullmatch(
+    if not books and not related and not ranked and not re.fullmatch(
             r"(?:(?:а|теперь|если|для|только|у меня|на|уровень|уровня|и|now|for|what about|at) )*"
             r"[abc][12]", q, re.I):
         return None
@@ -278,11 +307,21 @@ def reading_transition(question: str, scope=None, *, transcript=None):
     if (e.book_id or e.book_title or e.multi_book_titles or e.multi_author_regex or
             e.year_from or e.year_to or e.word and not books):
         return None
-    if (_EXCLUSION.search(q) or not e.author_regex and _UNRESOLVED_NAME.search(q)):
+    if e.country and e.cefr and re.search(r"\b\w+ (?:авторов|писателей|authors?|writers?)\b", q, re.I):
+        # Nationality alone is not an instruction to change text language.
+        from scripts.v2.patterns.registry import BOOK_LANGUAGE_RE, EXPLICIT_TEXT_LANGUAGE_RE
+        if not (BOOK_LANGUAGE_RE.search(q) or EXPLICIT_TEXT_LANGUAGE_RE.search(q)):
+            e = replace(e, lang_hint=None)
+    if ranked:
+        return _ranked_reading(q, e, prev), True
+    if re.search(r"\b(?:книг[аиуе]?|читать|почитать|books?|read)\s+(?:про|об?|about|on)\s+", q, re.I):
+        # A topic constraint cannot be applied by the popularity tool.
+        return None
+    if (_EXCLUSION.search(q) or not e.author_regex and not e.country and _UNRESOLVED_NAME.search(q)):
         return _clarify(q, "Уточните полное имя автора, чьи книги нужно подобрать.",
                         "Please give the full name of the author to include."), False
     if label == "author_closest" and _PLURAL_AUTHOR.search(q) and not e.author_regex:
-        return _clarify(q, "Уточните, чьи книги проверить. Назовите одного из авторов в таблице.",
+        return _clarify(q, "Уточните, чьи книги проверить. Назовите автора или номер строки в таблице.",
                         "Which author's books should I check? Name an author in the table."), True
     # A new broad request explicitly filtered by country or language
     # must not inherit an unrelated author's name.

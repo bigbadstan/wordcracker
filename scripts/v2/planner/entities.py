@@ -1320,6 +1320,12 @@ def _find_country(text: str) -> str | None:
 _LEVEL_RE = re.compile(r"\b(a1|a2|b1|b2|c1|c2)\b", re.IGNORECASE)
 
 
+def normalize_cefr(text: str) -> str:
+    """Only convert Cyrillic lookalikes in standalone level codes."""
+    return re.sub(r"\b[АВСавс][12]\b", lambda m: m[0].upper().translate(
+        str.maketrans("АВС", "ABC")), text)
+
+
 def _find_level(text: str) -> str | None:
     m = _LEVEL_RE.search(text)
     if m:
@@ -1735,7 +1741,8 @@ def extract(text: str) -> Entities:
             except Exception:
                 author_clarify_candidates = []
 
-    cefr_match = _LEVEL_RE.search(text)
+    levels = normalize_cefr(text)
+    cefr_match = _LEVEL_RE.search(levels)
     return Entities(
         author_regex=primary_regex_override or primary_author[1],
         author_label=primary_author[0],
@@ -1746,7 +1753,7 @@ def extract(text: str) -> Entities:
         year_to=year_to,
         country=_find_country(text),
         cefr=cefr_match.group(1).upper() if cefr_match else None,
-        level=_find_level(text),
+        level=_find_level(levels),
         emotion=_find_emotion(text),
         etymology_family=_find_etymology(text),
         pos_filter=_find_pos(text),

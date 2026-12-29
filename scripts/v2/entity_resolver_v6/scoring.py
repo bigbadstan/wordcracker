@@ -66,6 +66,9 @@ _RU_TO_EN_FIRST_NAMES = {
     "конана": "conan",
     "артур": "arthur",
     "артура": "arthur",
+    "ричард": "richard",
+    "ричарда": "richard",
+    "ричарду": "richard",
     "александр": "alexander",
     "александра": "alexander",
     "виктор": "victor",
@@ -93,7 +96,6 @@ _RU_TO_EN_FIRST_NAMES = {
     "честертон": "chesterton",  # fallback if surname appears in extra
     "оскар": "oscar",
     "марк": "mark",
-    "артура": "arthur",
     "оливер": "oliver",
     "генри": "henry",
     "джон": "john",

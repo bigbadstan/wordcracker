@@ -33,7 +33,7 @@ def test_actual_style_to_reading_is_an_edit_using_the_pivot_and_not_the_top_neig
     data = {"pivot_author": NAME, "top": rows, "metric_explanations": [{"metric": "burrows_delta"}]}
     result = ToolResult.success("author_influences", data)
     active = Turn().finish(seed, [result], False)["result"]
-    assert active["scope"] == PIVOT
+    assert active["scope"] == dict(PIVOT, neighbors=["Thorne, Guy"])
     assert len(active["tables"]) == 1 and "Thorne" in str(active["tables"])
     assert "metric_explanations" not in str(active["tables"])
     original = deepcopy(active)
@@ -145,3 +145,40 @@ def test_a_wrong_pivot_is_not_exported():
     p = build("author_closest", e)
     assert not research._scope(p, [ToolResult.success("author_influences", {"pivot_author": "Thorne, Guy"})])
     assert not research._scope(p, [ToolResult.success("wrong_tool", {"pivot_author": NAME})])
+
+
+@pytest.mark.parametrize("prompt,name", [
+    ("Какие книги первого автора из таблицы подойдут на B2?", "Thorne, Guy"),
+    ("А что почитать у второго на В2?", "Brady, Cyrus Townsend"),
+    ("Books by the first author for B2?", "Thorne, Guy"),
+    ("Книги автора № 2 на B2", "Brady, Cyrus Townsend"),
+])
+def test_ranking_is_local_to_the_selected_branch(prompt, name):
+    scope = dict(PIVOT, neighbors=["Thorne, Guy", "Brady, Cyrus Townsend"])
+    t = focused(scope)
+    p = t.resolve(prompt)
+    assert p.intent == "learning_books" and p.entities.cefr == "B2"
+    assert p.steps[0].args["author_regex"] == f"^{name}$" and t.action == "edit"
+    saved = t.finish(p, [], False)["result"]
+    assert saved["scope"]["author_name"] == name and "neighbors" not in saved["scope"]
+    assert next_turn(saved).resolve("А теперь В1?").steps[0].args["author_regex"] == f"^{name}$"
+    assert focused(scope).resolve(Q.replace("B2", "В2")).entities.author_regex == "^" + NAME
+
+
+@pytest.mark.parametrize("q", ["Книги 99-го автора на B2", "Книги первого и второго автора на B2",
+                               "Books by the second author for B2", "Книги автора №0 на B2"])
+def test_unknown_rank_does_not_fall_back_to_pivot(q):
+    p = focused(dict(PIVOT, neighbors=["Thorne, Guy"])).resolve(q)
+    assert p.needs_clarify and not p.steps
+
+
+@pytest.mark.parametrize("names", [[".*"], ["Y"]*31, ["X", "X"], ["^X"], [None], [1234], "1"])
+def test_rank_names_are_bounded_literal_labels(names):
+    with pytest.raises(ValueError):
+        focused(dict(PIVOT, neighbors=names))
+
+
+def test_explicit_country_is_independent_of_implicit_book_language():
+    p = focused().resolve("Books by French authors for B2")
+    assert p.steps[0].args == {"top": 10, "country": "FR", "lang": "en", "for_reading": True}
+    assert focused().resolve("French books by German authors for B2").steps[0].args["lang"] == "fr"
