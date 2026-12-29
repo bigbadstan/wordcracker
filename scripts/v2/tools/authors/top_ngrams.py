@@ -53,7 +53,7 @@ from scripts.v2.contracts.schemas import (
     # semantic_class=motion. Bump invalidates cache that returned
     # empty for «глаголы движения у Диккенса» whenever the affinity-
     # ranked top-N intersected MOTION_VERBS at 0.
-    wrapper_version="v5-phase3-motion-fallback",
+    wrapper_version="v6-ordered-batch-unigrams",
 )
 @v1_contract(v1_fn="scripts.rag_tools.top_ngrams_by_author",
              schema=V1TopNgramsByAuthor)

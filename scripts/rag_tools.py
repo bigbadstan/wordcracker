@@ -702,46 +702,107 @@ def warm_period_tokens(year_from: int | None = None,
 
 
 def _scan_unigrams(book_ids: list[str]) -> tuple[Counter, int, int]:
-    """Aggregate raw lines in C. Normalize/filter each distinct token once.
+    """Count binary lines in bounded batches. Decode only distinct spellings.
 
-    CR, LF and CRLF are exactly the universal newline boundaries in the
-    original UTF-8 text stream. Splitting CRLF twice adds only an empty
-    token, which is discarded. Avoid splitlines() on Unicode text, since
-    it also splits inside a token at e.g. U+2028. Input order is retained
-    through both counters, preserving most_common tie breaking.
+    Token order in a single Arrow array is first appearance, so the raw
+    counter and the normalized counter both preserve most_common ties.
+    Working storage is one batch, one partial token and the vocabulary.
     """
-    def _read(pg: str) -> bytes | None:
-        path = _tokens_path(pg)
-        if not path.exists():
-            return None
-        with open(path, "rb") as fh:
-            return fh.read()
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    try:
+        from scripts.v2.budget import check_deadline
+    except ImportError:
+        from v2.budget import check_deadline
 
     raw_counts = Counter()
-    used = 0
+    blocks = []
+    size = used = 0
 
-    def _consume(raw: bytes | None) -> None:
+    def flush():
+        nonlocal size
+        check_deadline()
+        if not blocks:
+            return
+        data = pa.array(blocks, type=pa.binary())
+        blocks.clear()
+        size = 0
+        parts = pc.list_flatten(pc.split_pattern(data, pattern="\n"))
+        check_deadline()
+        counts = pc.value_counts(parts)
+        del parts, data
+        for start in range(0, len(counts), 32768):
+            check_deadline()
+            batch = counts.slice(start, 32768)
+            tokens = batch.field("values").to_numpy(zero_copy_only=False)
+            amounts = batch.field("counts").to_numpy().tolist()
+            raw_counts.update(dict(zip(tokens, amounts)))
+
+    def add(data):
+        nonlocal size
+        if data:
+            blocks.append(data)
+            size += len(data)
+            if size >= 32 * 1024 * 1024 or len(blocks) >= 512:
+                flush()
+
+    limit = 2 * 1024 * 1024
+
+    def read_one(pg):
+        # No unbounded worker reads or outstanding file handles on cancellation.
+        path = _tokens_path(pg)
+        try:
+            if path.stat().st_size >= limit:
+                return path
+            with open(path, "rb") as fh:
+                raw = fh.read(limit)
+            return raw if len(raw) < limit else path
+        except FileNotFoundError:
+            return None
+
+    def consume(item):
         nonlocal used
-        if raw is not None:
-            used += 1  # including an empty, but present, file
-            raw_counts.update(raw.replace(b"\r", b"\n").split(b"\n"))
+        check_deadline()
+        if item is None:
+            return
+        used += 1
+        if isinstance(item, bytes):
+            add(item.replace(b"\r", b"\n"))
+            return
+        with open(item, "rb") as fh:
+            pending = b""
+            while chunk := fh.read(limit):
+                check_deadline()
+                chunk = pending + chunk.replace(b"\r", b"\n")
+                end = chunk.rfind(b"\n")
+                if end < 0:
+                    pending = chunk
+                    continue
+                add(chunk[:end])
+                pending = chunk[end + 1:]
+            add(pending)
 
+    check_deadline()
     if len(book_ids) > 16:
         from concurrent.futures import ThreadPoolExecutor
-        # Bound queued raw data even when decoding is slower than the disk.
         with ThreadPoolExecutor(max_workers=8) as pool:
-            for offset in range(0, len(book_ids), 16):
-                for raw in pool.map(_read, book_ids[offset:offset + 16]):
-                    _consume(raw)
+            for i in range(0, len(book_ids), 16):
+                check_deadline()
+                for item in pool.map(read_one, book_ids[i:i + 16]):
+                    consume(item)
     else:
         for pg in book_ids:
-            _consume(_read(pg))
-
+            check_deadline()
+            consume(read_one(pg))
+    flush()
     counter = Counter()
-    for line, count in raw_counts.items():
+    for i, (line, count) in enumerate(raw_counts.items()):
+        if not i % 8192:
+            check_deadline()
         word = line.decode("utf-8").strip().lower()
         if word not in STOPWORDS and _is_clean_token(word):
             counter[word] += count
+    check_deadline()
     return counter, used, sum(counter.values())
 
 
@@ -877,6 +938,8 @@ def top_ngrams_by_author(author_regex: str, n: int = 2, top: int = 20,
         _log(f"top_ngrams_by_author(n={n},pos={pos_filter}) done in {time.perf_counter()-t0:.2f}s, "
              f"used {used} books, {total_ngrams:,} ngrams")
         return out
+    except TimeoutError:
+        raise
     except Exception as e:
         return {"error": "top_ngrams_by_author failed", "details": str(e)}
 

@@ -1,11 +1,14 @@
 """The period scan must retain the original per-line token semantics."""
 from collections import Counter
+from threading import Event
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pandas as pd
 import pytest
 
 from scripts import rag_tools as rt
+from scripts.v2.budget import tool_deadline
 
 
 def _reference(paths, pos_filter, top):
@@ -72,3 +75,54 @@ def test_repeated_unigrams_are_filtered_once_per_distinct_spelling(tmp_path, mon
         result = rt.top_ngrams_by_author(".*", n=1)
     assert result["total_ngrams"] == 10000
     assert check.call_count <= 4
+
+
+def test_first_seen_ties_survive_parallel_reads_and_a_batch_boundary(tmp_path, monkeypatch):
+    (tmp_path / "first").write_bytes(b"Zulu\r\ncanyon\nAlpha\nstorm")
+    (tmp_path / "middle").write_bytes(b"the\n123\n")
+    (tmp_path / "last").write_bytes(b" STORM \nalpha\n ZULU\nCANYON")
+    monkeypatch.setattr(rt, "_tokens_path", lambda pg: tmp_path / pg)
+    counts, used, total = rt._scan_unigrams(["first"] + ["middle"] * 511 + ["last"])
+    assert counts.most_common() == [("zulu", 2), ("canyon", 2), ("alpha", 2), ("storm", 2)]
+    assert (used, total) == (513, 8)
+
+
+def test_large_book_splits_inside_utf8_and_between_crlf(tmp_path, monkeypatch):
+    block = 2 * 1024 * 1024
+    filler = (b"0" * 255 + b"\n") * (block // 256 - 1)
+    first = filler + b" " * 252 + b"caf\xc3"
+    second = b"\xa9\r\n" + filler + b" " * 247 + b"storm\r"
+    assert len(first) == len(second) == block
+    (tmp_path / "large").write_bytes(first + second + b"\nanchor\nSTORM")
+    monkeypatch.setattr(rt, "_tokens_path", lambda pg: tmp_path / pg)
+    counts, used, total = rt._scan_unigrams(["large"] + ["missing"] * 16)
+    assert list(counts.items()) == [("café", 1), ("storm", 2), ("anchor", 1)]
+    assert (used, total) == (1, 4)
+
+
+def test_truncated_utf8_cannot_be_completed_by_the_next_book(tmp_path, monkeypatch):
+    (tmp_path / "left").write_bytes(b"caf\xc3")
+    (tmp_path / "right").write_bytes(b"\xa9\nstorm")
+    monkeypatch.setattr(rt, "_tokens_path", lambda pg: tmp_path / pg)
+    with pytest.raises(UnicodeDecodeError):
+        rt._scan_unigrams(["left", "right"] + ["missing"] * 16)
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+def test_threaded_scan_stops_before_next_batch_on_deadline(tmp_path, monkeypatch, cancel):
+    started, cancelled = Event(), Event()
+    budget = SimpleNamespace(cancel_event=cancelled, remaining_s=lambda: 0 if started.is_set() else 30)
+    opened = []
+
+    def path(pg):
+        opened.append(pg)
+        if cancel:
+            cancelled.set()
+        started.set()
+        return tmp_path / pg
+
+    monkeypatch.setattr(rt, "_tokens_path", path)
+    with pytest.raises(TimeoutError, match="cancelled" if cancel else "deadline"), tool_deadline(budget, 30):
+        rt._scan_unigrams([f"PG{i}" for i in range(33)])
+        pytest.fail("an interrupted scan returned partial counts")
+    assert 1 <= len(opened) <= 16
