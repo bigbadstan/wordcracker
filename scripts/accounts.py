@@ -23,7 +23,9 @@ MAX_STATE = 2 * 1024 * 1024
 SESSION_TTL = 7 * 86400
 LOGIN_TTL = 600
 SESSION = "__Host-wordcracker"
-CHALLENGE = "__Host-wc-login"
+CHALLENGE = "__Host-wc-login-"
+MAX_CHALLENGES = 5
+LOGIN_CAPACITY = 4096
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS members (
   subject TEXT PRIMARY KEY, revision INTEGER NOT NULL DEFAULT 0, notebook TEXT
@@ -36,6 +38,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   display TEXT NOT NULL, expires INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS sessions_expiry ON sessions(expires);
+CREATE INDEX IF NOT EXISTS logins_expiry ON logins(expires);
 """
 
 
@@ -76,16 +79,45 @@ def _cookie(name, value, age):
     return f"{name}={value}; Secure; HttpOnly; Path=/; SameSite=Strict; Max-Age={age}"
 
 
-def _digest(headers, name):
+def _cookies(headers):
     jar = SimpleCookie()
     try:
         jar.load(headers.get("cookie", ""))
     except CookieError:
         raise Denied(401) from None
-    value = jar[name].value if name in jar else ""
+    return jar
+
+
+def _proof_digest(value):
     if not re.fullmatch(r"[\w-]{43}", value, re.ASCII):
         return ""
     return hashlib.sha256(value.encode()).hexdigest()
+
+
+def _digest(headers, name):
+    cookie = _cookies(headers).get(name)
+    return _proof_digest(cookie.value) if cookie else ""
+
+
+def _challenges(headers):
+    # Each page gets its own proof, including two initial requests sent
+    # before either tab has received a cookie. The nonce is only a selector.
+    return {name[len(CHALLENGE):]: _proof_digest(cookie.value)
+            for name, cookie in _cookies(headers).items()
+            if re.fullmatch(CHALLENGE + r"[\w-]{43}", name, re.ASCII)}
+
+
+def _expire_challenges(db, pending):
+    db.executemany("UPDATE logins SET expires=0 WHERE digest=? AND nonce=?",
+                   ((digest, nonce) for nonce, digest in pending.items()))
+    return [_cookie(CHALLENGE + nonce, "", 0) for nonce in pending]
+
+
+def _expire_sessions(db, now, digest=""):
+    # Expired slots hold no account information, even when the next login
+    # reuses a different slot. A missing cookie has no valid digest.
+    db.execute("UPDATE sessions SET expires=0, subject='', csrf='', display='' "
+               "WHERE (expires<=? AND subject!='') OR digest=?", (now, digest))
 
 
 def _session(db, headers, *, csrf=True):
@@ -153,14 +185,31 @@ def _bootstrap(headers, now):
         # in JS storage or send the Google credential to the chat pipeline.
         proof = secrets.token_urlsafe(32)
         nonce = secrets.token_urlsafe(32)
-        db.execute("DELETE FROM logins WHERE expires <= ?", (now,))
-        db.execute("DELETE FROM sessions WHERE expires <= ?", (now,))
-        if db.execute("SELECT count(*) FROM logins").fetchone()[0] >= 4096:
-            raise Denied(429)
-        db.execute("INSERT INTO logins VALUES(?,?,?)",
-                   (hashlib.sha256(proof.encode()).hexdigest(), nonce, now + LOGIN_TTL))
-    return {"mode": "login", "clientId": client, "nonce": nonce}, [
-        _cookie(CHALLENGE, proof, LOGIN_TTL)]
+        db.execute("BEGIN IMMEDIATE")
+        _expire_sessions(db, now)
+        # Keep the newest live tabs and expire used or evicted proofs.
+        # Reopening a page never extends an existing challenge's lifetime.
+        pending = _challenges(headers)
+        live = []
+        for key, digest in pending.items():
+            row = db.execute("SELECT expires FROM logins WHERE digest=? AND nonce=? AND expires>?",
+                             (digest, key, now)).fetchone()
+            if row:
+                live.append((row[0], key))
+        # For equal expiries the cookie order breaks ties, not the rowid
+        # (an older slot might have been reused more recently).
+        for _, key in sorted(live, key=lambda pair: pair[0])[-(MAX_CHALLENGES - 1):]:
+            pending.pop(key)
+        cookies = _expire_challenges(db, pending)
+        slot = (_proof_digest(proof), nonce, now + LOGIN_TTL)
+        reused = db.execute("UPDATE logins SET digest=?, nonce=?, expires=? WHERE rowid=("
+                            "SELECT rowid FROM logins WHERE expires<=? LIMIT 1)", (*slot, now))
+        if not reused.rowcount:
+            if db.execute("SELECT count(*) FROM logins").fetchone()[0] >= LOGIN_CAPACITY:
+                raise Denied(429)
+            db.execute("INSERT INTO logins VALUES(?,?,?)", slot)
+    cookies.append(_cookie(CHALLENGE + nonce, proof, LOGIN_TTL))
+    return {"mode": "login", "clientId": client, "nonce": nonce}, cookies
 
 
 def _login(headers, body, now):
@@ -168,9 +217,18 @@ def _login(headers, body, now):
     credential = body.get("credential")
     if not isinstance(credential, str) or not 1 <= len(credential) <= 16384:
         raise Denied(400)
+    pending = _challenges(headers)
+    nonce = body.get("nonce")
+    if "nonce" not in body and len(pending) == 1:
+        nonce = next(iter(pending))
+    if not isinstance(nonce, str) or nonce not in pending:
+        raise Denied(401)
+    # Commit consumption before calling Google, even if verification fails.
+    # A failed attempt must leave other tabs' outstanding proofs untouched.
     with _database() as db:
-        record = db.execute("DELETE FROM logins WHERE digest=? AND expires>? RETURNING nonce",
-                            (_digest(headers, CHALLENGE), now)).fetchone()
+        db.execute("BEGIN IMMEDIATE")
+        record = db.execute("UPDATE logins SET expires=0 WHERE digest=? AND nonce=? AND expires>? "
+                            "RETURNING nonce", (pending.pop(nonce), nonce, max(now, int(time.time())))).fetchone()
     if record is None:
         raise Denied(401)
     claims = _verify(credential, client)
@@ -184,12 +242,18 @@ def _login(headers, body, now):
     display = claims.get("name") or claims.get("given_name") or "Мой аккаунт"
     session = secrets.token_urlsafe(32)
     with _database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        cookies = _expire_challenges(db, pending)
         db.execute("INSERT OR IGNORE INTO members(subject) VALUES(?)", (subject,))
-        db.execute("DELETE FROM sessions WHERE digest=?", (_digest(headers, SESSION),))
-        db.execute("INSERT INTO sessions VALUES(?,?,?,?,?)",
-                   (hashlib.sha256(session.encode()).hexdigest(), subject, secrets.token_urlsafe(32),
-                    str(display)[:100], now + SESSION_TTL))
-    return {"ok": True}, [_cookie(CHALLENGE, "", 0), _cookie(SESSION, session, SESSION_TTL)]
+        _expire_sessions(db, now, _digest(headers, SESSION))
+        slot = (_proof_digest(session), subject, secrets.token_urlsafe(32),
+                str(display)[:100], now + SESSION_TTL)
+        reused = db.execute("UPDATE sessions SET digest=?, subject=?, csrf=?, display=?, expires=? "
+                            "WHERE rowid=(SELECT rowid FROM sessions WHERE expires<=? LIMIT 1)", (*slot, now))
+        if not reused.rowcount:
+            db.execute("INSERT INTO sessions VALUES(?,?,?,?,?)", slot)
+    cookies.extend([_cookie(CHALLENGE + nonce, "", 0), _cookie(SESSION, session, SESSION_TTL)])
+    return {"ok": True}, cookies
 
 
 def _encoded(value):
@@ -290,7 +354,7 @@ def handle(path, headers, raw):
                 db.execute("BEGIN IMMEDIATE")
                 session = _session(db, headers)
                 if path == "logout":
-                    db.execute("DELETE FROM sessions WHERE digest=?", (session["digest"],))
+                    _expire_sessions(db, now, session["digest"])
                     data, cookies = {"ok": True}, [_cookie(SESSION, "", 0)]
                 elif path == "notebook":
                     data, cookies = _save(db, session["subject"], body), []
