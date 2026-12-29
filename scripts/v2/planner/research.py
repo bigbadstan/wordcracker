@@ -220,7 +220,62 @@ def _scope(plan: QueryPlan, results=()) -> dict:
     return scope
 
 
+def _reader_lists(values):
+    """Only deliberate user marks may be persisted. Never accept computed scores."""
+    known = _word_list(values["known"])
+    read = values["read"]
+    _require(isinstance(read, list) and len(read) <= 100 and
+             all(isinstance(pg, str) and re.fullmatch(r"PG[1-9][0-9]{0,8}", pg) for pg in read)
+             and len(set(read)) == len(read))
+    return known, read
+
+
+def validate_reader_settings(value):
+    _require(isinstance(value, dict) and set(value) == {"enabled", "level", "read", "known"})
+    _require(type(value["enabled"]) is bool)
+    _require(isinstance(value["level"], str) and re.fullmatch(r"(?:[ABC][12])?", value["level"]))
+    _reader_lists(value)
+
+
+def _reader_params(params):
+    _require(isinstance(params, dict))
+    if set(params) == {"reason"}:
+        _require(params["reason"] in ("disabled", "level"))
+        return params
+    required = {"cefr", "known", "read", "focus"}
+    _require(required <= set(params) <= required | {"author_name", "author_label"})
+    known, _ = _reader_lists(params)
+    focus = _word_list(params["focus"])
+    # The scorer folds typographic apostrophes and case. Match that
+    # boundary so a word can never count towards both categories.
+    _require(len(focus) <= 30 and len({w.casefold().replace("’", "'") for w in known + focus})
+             == len(known) + len(focus))
+    _reader_entity(params)
+    return params
+
+
+def _reader_entity(params):
+    # Reuse the same literal author selectors and CEFR whitelist as all
+    # notebook edits. No arbitrary fields, tool parameters or regexes.
+    filters = {k: v for k, v in params.items() if k in {"cefr", "author_name", "author_label"}}
+    _, e = _read_scope({"intent": "learning_books", "lang_hint": "en", **filters})
+    e.raw_misc["reader"] = {k: params[k] for k in ("read", "known", "focus")}
+    return e
+
+
+def _reader_plan(question, params):
+    if params.get("reason") == "disabled":
+        return edits._clarify(question, "Персонализация выключена. Её можно включить в профиле читателя.",
+                              "Personalization is off. You can turn it on in your reader profile.")
+    if params.get("reason") == "level":
+        return edits._clarify(question, "Выберите уровень в профиле читателя или спросите «Какие книги подойдут для B2?».",
+                              "Choose a level in your reader profile or ask which books suit you at B2.")
+    return build("learning_books", _reader_entity(params))
+
+
 def _parameters(action, params):
+    if action == "reader":
+        return _reader_params(params)
     _require(isinstance(action, str) and action in _PARAM_KEYS)
     _require(isinstance(params, dict) and set(params) <= _PARAM_KEYS[action])
     for key, v in params.items():
@@ -252,6 +307,9 @@ def validate(context):
         _require(not selected)
     if "action" in context:
         _parameters(context["action"], context.get("params", {}))
+        if context["action"] == "reader":
+            _require(not selected and (not source or not source["words"] and
+                     source["scope"].get("intent") == "learning_books"))
     else:
         _require("params" not in context)
 
@@ -321,6 +379,8 @@ class Turn:
                    context.get("action", "query"), context.get("params", {}))
 
     def resolve(self, question: str) -> QueryPlan | None:
+        if self.action == "reader":
+            return _reader_plan(question, self.params)
         source = self.source or {}
         pool = source.get("words", [])
         selected = set(self.selected)
@@ -398,7 +458,12 @@ class Turn:
     def finish(self, plan: QueryPlan, results, partial: bool) -> dict:
         if partial:
             return {"version": 1, "result": None, "keep": True}
-        tables = [table for r in results if r.ok for table in extract_tables(r.tool, r.data)]
+        if self.action == "reader":
+            from scripts.v2.reader_evidence import reader_table
+            ranked = reader_table(plan, results)
+            tables = [ranked] if ranked else []
+        else:
+            tables = [table for r in results if r.ok for table in extract_tables(r.tool, r.data)]
         words = _table_words(tables)
         if self.action in ("define", "export"):
             words = list(plan.entities.raw_misc["_prior_words"])

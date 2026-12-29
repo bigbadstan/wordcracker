@@ -175,7 +175,7 @@
       "path": "v2/contracts/fixtures/scripts.rag_tools.top_books_by_downloads.json",
       "size_bytes": 886,
       "status": "ok",
-      "v1_fingerprint": "cfc16d7ef636",
+      "v1_fingerprint": "561cf749c7ca",
       "v1_qualname": "scripts.rag_tools.top_books_by_downloads"
     },
     {

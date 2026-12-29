@@ -448,11 +448,13 @@ def _reading(plan: QueryPlan, books: dict[str, list[str]], results: list[ToolRes
     return notes
 
 
-def _ranked_books(plan: QueryPlan, results: list[ToolResult], ru: bool) -> str | None:
+def _ranked_books(plan: QueryPlan, results: list[ToolResult], ru: bool, *,
+                  table_only: bool = False) -> str | dict | None:
     from scripts.v2.planner.builders.learning import learning_book_cefr
 
     e, source = plan.entities, results[0]
     learning = plan.intent == "learning_books"
+    reader = (e.raw_misc or {}).get("reader") if learning else None
     if (not plan.steps or source.tool not in {"top_books_by_downloads", "top_books_by_country"}
             or plan.steps[0].tool != source.tool or e.multi_author_regex):
         return None
@@ -488,6 +490,19 @@ def _ranked_books(plan: QueryPlan, results: list[ToolResult], ru: bool) -> str |
     pool = d.get("top", [])
     if not isinstance(pool, list) or len(pool) > args["top"]:
         return None
+    if reader is not None:
+        excluded = set(reader["read"])
+        if (args.get("for_reading") is not True or args["lang"] != "en" or args["top"] != 10
+                or not isinstance(d.get("top"), list) or set(args.get("exclude_pg_ids", [])) != excluded
+                or any(source.query.get(k) != args.get(k)
+                       for k in ("lang", "top", "for_reading", "author_regex", "country"))
+                or any(not isinstance(row, dict) or not isinstance(row.get("id"), str)
+                       or not re.fullmatch(r"PG[1-9][0-9]{0,8}", row["id"]) or row["id"] in excluded
+                       or not isinstance(row.get("title"), str) or not row["title"].strip()
+                       or row.get("author") is not None and not isinstance(row["author"], str)
+                       for row in pool)
+                or len({row["id"] for row in pool}) != len(pool)):
+            return None
     author_key = ""
     if learning and e.author_regex:
         if ("top" not in d or source.query.get("author_regex") != e.author_regex
@@ -497,6 +512,9 @@ def _ranked_books(plan: QueryPlan, results: list[ToolResult], ru: bool) -> str |
             pool = _reading_pool(pool, e.author_regex)
             author_key = _name_key(pool[0]["author"])
     if not pool:
+        if reader is not None:
+            return scope + ("В проверенной части каталога нет доступных изданий вне списка прочитанных."
+                            if ru else "No available editions outside your read list in this catalogue sample.")
         if country:
             return scope + ("Среди авторов с разметкой страны подходящих книг не найдено." if ru else
                             "No books matched among authors with a country tag.")
@@ -516,6 +534,8 @@ def _ranked_books(plan: QueryPlan, results: list[ToolResult], ru: bool) -> str |
     heading = "Книги по числу скачиваний" if ru else "Books by downloads"
     if learning:
         heading = "Что почитать" if ru else "Reading suggestions"
+        if reader is not None:
+            heading = "Персональная подборка" if ru else "Personal reading suggestions"
         target = learning_book_cefr(e) or e.level
         if target:
             heading += " · " + _label(target)
@@ -542,7 +562,20 @@ def _ranked_books(plan: QueryPlan, results: list[ToolResult], ru: bool) -> str |
                         if ru else f"Only authors tagged with country {_label(country)} are included.")
     if e.year_from or e.year_to:
         sections.append("Период издания не проверялся." if ru else "Publication years were not filtered.")
-    if learning and d["lang"] == "en":
+    if reader is not None:
+        from scripts.v2.reader_evidence import rank_editions, reader_sections
+        scores = _scores(results[1:], set(books), author_key)
+        authors = {r["id"]: r.get("author") for r in pool}
+        for result in results[1:]:
+            pg = result.query.get("pg_id")
+            if pg in scores and result.data.get("author") and authors.get(pg):
+                if _name_key(result.data["author"]) != _name_key(authors[pg]):
+                    scores.pop(pg)
+        table = rank_editions(e, pool, results[1:], scores)
+        if table_only:
+            return table
+        sections.extend(reader_sections(e, books, table, ru))
+    elif learning and d["lang"] == "en":
         sections.extend(_reading(plan, books, results[1:], ru, author_key))
     else:
         if learning or e.level or e.cefr:
@@ -927,6 +960,19 @@ def render_evidence(plan: QueryPlan, results: list[ToolResult], *,
                     question: str = "") -> str | None:
     """Return None for unsupported plans and contracts, retaining the normal renderer."""
     text = question or (plan.entities.raw_misc or {}).get("raw_text")
+    if plan.intent == "learning_books" and "reader" in (plan.entities.raw_misc or {}):
+        # Personal requests never fall through to a generic recommendation.
+        ru = any("а" <= c <= "я" or c == "ё" for c in (text or "").lower())
+        try:
+            if (results and isinstance(plan.entities.raw_misc["reader"], dict)
+                    and not any(r.source_info and r.source_info.has_user_uploads for r in results)):
+                body = _ranked_books(plan, results, ru)
+                if body:
+                    return body
+        except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+            pass
+        return ("Не удалось проверить данные для персональной подборки. Рекомендаций нет."
+                if ru else "The evidence for your reading list could not be verified. No recommendations are available.")
     if plan.intent in ("author_closest", "author_influences"):
         ru = any("а" <= c <= "я" or c == "ё" for c in (text or "").lower())
         try:

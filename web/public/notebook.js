@@ -114,6 +114,136 @@
     return subset;
   }
 
+  // Only manual decisions live in the notebook. Automatic interests are a
+  // projection of the surviving records, never a second, unerasable history.
+  const levelOK = v => typeof v === "string" && (v === "" || /^[ABC][12]$/.test(v));
+  const editionOK = v => typeof v === "string" && /^PG[1-9][0-9]{0,8}$/.test(v);
+  const readerWord = w => w.replace(/’/g,"'");
+  const emptyReader = () => ({enabled:true, level:"", known:[], read:[]});
+  function readerSettings(value) {
+    check(isObject(value) && Object.keys(value).length === 4 && typeof value.enabled === "boolean" &&
+      levelOK(value.level) && Array.isArray(value.read) && value.read.every(editionOK));
+    check(value.read.length <= 100, "Можно отметить до 100 прочитанных изданий.");
+    check(Array.isArray(value.known) && value.known.length <= 200, "Можно отметить до 200 знакомых слов.");
+    const known = wordList(value.known);
+    check(known.every((w,i) => w === value.known[i]) && known.length === value.known.length &&
+      new Set(value.read).size === value.read.length);
+    return {enabled:value.enabled, level:value.level, known:[...new Set(known.map(readerWord))], read:[...value.read]};
+  }
+  const themes = {
+    author_closest:"Стиль авторов", author_compare:"Сравнение авторов",
+    author_vocab:"Лексика авторов", author_top_words:"Частотность", book_top_words:"Частотность",
+    book_vocab:"Лексика книг", learning:"Изучение языка", learning_books:"Подбор книг",
+    book_recommendation:"Подбор книг", book_readability:"Сложность текста",
+    book_readability_compare:"Сложность текста", word_contexts:"Примеры употребления",
+    word_timeline:"История языка", word_usage_reference:"Современная лексика",
+    book_archaic:"Архаизмы", author_metadata:"Биографии", word_collocates:"Сочетаемость"
+  };
+  function authorInfo(scope) {
+    const valid = s => typeof s === "string" && s.length <= 100 && /\p{L}/u.test(s)
+      && /^[\p{L}\p{N}_ .(),’'-]+$/u.test(s);
+    const author = {};
+    if (valid(scope.author_name)) author.author_name = scope.author_name;
+    if (valid(scope.author_label)) author.author_label = scope.author_label;
+    const name = author.author_name || author.author_label;
+    return name ? {...author, name} : null;
+  }
+  function requestedLevel(item) {
+    if (item.intent !== "learning_books" || !levelOK(item.scope.cefr)) return "";
+    const q = item.question.toUpperCase().replace(/А/g,"A").replace(/В/g,"B").replace(/С/g,"C");
+    const bands = q.match(/(?<![\p{L}\d])[ABC][12](?![\p{L}\d])/gu);
+    return bands && bands.every(b => b === item.scope.cefr) ? item.scope.cefr : "";
+  }
+  function projection(state) {
+    const {enabled, level:chosenLevel, known, read} = state.reader || emptyReader();
+    const interests = new Map(), editions = new Map(), topics = new Map();
+    const words = new Set(), mastered = new Set(known);
+    let inferredLevel = "", results = 0;
+    function book(id, label, direct) {
+      if (!editionOK(id)) return;
+      const row = editions.get(id) || {id,title:id,count:0};
+      if (typeof label === "string" && label.trim() && row.title === id) row.title = label.trim().slice(0,200);
+      if (direct) row.count++;
+      editions.set(id,row);
+    }
+    // Only a deliberate question about a book is a vote for it. Catalog
+    // rows are available to mark as read but never train their own ranking.
+    const addWord = word => {const w = readerWord(word); if (!mastered.has(w)) words.add(w);};
+    if (enabled) for (const c of [...state.collections].reverse()) c.words.forEach(addWord);
+    const saved = enabled ? new Set(state.collections.flatMap(c => c.words.map(readerWord))).size : 0;
+    const byId = new Map(state.items.map(i => [i.id,i]));
+    if (enabled) for (const item of [...state.items].reverse()) {
+      const s = item.scope;
+      for (const t of item.tables || []) {
+        const col = t.columns;
+        const id = col.includes("pg_id") ? col.indexOf("pg_id") :
+          /^top_books_by_(?:downloads|country|recency)$/.test(t.tool) ? col.indexOf("id") : -1;
+        const title = col.findIndex(k => ["title","book","book_title"].includes(k));
+        if (id >= 0 && title >= 0) for (const row of t.rows) book(row[id],row[title],false);
+      }
+      if (item.action === "reader" || item.kind === "collection") continue;
+      results++;
+      if (!inferredLevel) inferredLevel = requestedLevel(item);
+      const prev = byId.get(item.parent_id);
+      const author = authorInfo(s), prior = prev && authorInfo(prev.scope);
+      if (author && (!prev || prior?.name !== author.name)) {
+        const key = author.name.toLowerCase();
+        const entry = interests.get(key) || {...author,count:0};
+        entry.count++;
+        interests.set(key,entry);
+      }
+      book(s.book_id,s.book_title,prev?.scope.book_id !== s.book_id);
+      if (!prev || prev.intent !== item.intent) {
+        const name = has(themes,item.intent) ? themes[item.intent] : "";
+        if (name) topics.set(name,{name,count:(topics.get(name)?.count || 0)+1});
+      }
+      // A table shown once is a learning signal, never proof of mastery.
+      if (typeof s.word === "string" && s.word.length <= 100 &&
+          /^[A-Za-zÀ-ÖØ-öø-ÿŒœŸ]+(?:['’\-][A-Za-zÀ-ÖØ-öø-ÿŒœŸ]+)*$/.test(s.word)) addWord(s.word.toLowerCase());
+      item.words.forEach(addWord);
+    }
+    for (const id of read) book(id,id,false);
+    const ranked = map => [...map.values()].sort((a,b) => b.count-a.count);
+    return freeze({enabled,level:chosenLevel || inferredLevel,chosenLevel,inferredLevel,results,saved,
+      authors:ranked(interests),books:ranked(editions),topics:ranked(topics),
+      focus:[...words].slice(0,30),known:[...known],read:[...read]});
+  }
+
+  function profileOperation(profile, author, level = profile.level) {
+    if (!profile.enabled || !level || !levelOK(level)) return null;
+    const {read,known,focus} = profile;
+    const params = {cefr:level, read:[...read],known:[...known],focus:[...focus]};
+    if (author) {
+      if (author.author_name) params.author_name = author.author_name;
+      if (author.author_label) params.author_label = author.author_label;
+    }
+    return {action:"reader",params};
+  }
+
+  // Keep explicit research tasks and arbitrary queries free of profile data.
+  // The same grammar is used by both clients, including a return to an older card.
+  function readerContext(state, question, active) {
+    if (!question) return null;
+    const q = question.trim().toLowerCase().replace(/[.!?]+$/, "").trim().replace(/\s+/g," ");
+    const explicit = /^(?:(?:(?:подбери|посоветуй|порекомендуй|покажи|дай)(?: мне)? (?:книги|книгу|что почитать|подборку)|что (?:мне )?почитать|книги) (?:по (?:моему )?профилю|для меня)|(?:recommend books (?:for me|based on my profile)|my reading recommendations|подборка по профилю))$/u;
+    const personal = /^(?:что (?:мне )?почитать(?: дальше)?|(?:посоветуй|порекомендуй|подбери) мне (?:книгу|книги)|what should i read(?: next)?)$/u;
+    const change = active?.action === "reader" &&
+      q.match(/^(?:(?:а|на|для|теперь|уровень|now|at|for|what about) )*([abcавс][12])$/u);
+    const direct = explicit.test(q);
+    if (!direct && !change && !personal.test(q)) return null;
+    const profile = projection(state);
+    const level = change ? change[1].toUpperCase().replace("А","A").replace("В","B").replace("С","C") : profile.level;
+    if (!profile.enabled || !level) {
+      if (!direct && (change || !profile.enabled || !profile.results)) return null;
+      return {version:1,source:null,action:"reader",params:{reason:profile.enabled ? "level" : "disabled"}};
+    }
+    // A personal request on an author's card should respect that branch.
+    const author = change ? authorInfo(active.scope) :
+      (!direct && active && authorInfo(active.scope)) || profile.authors[0];
+    const source = change ? {id:active.id,scope:copyScope(active.scope),words:[]} : null;
+    return {version:1,source,...profileOperation(profile,author,level)};
+  }
+
   function decode(raw, remote = false) {
     if (raw === null) return blank();
     check(typeof raw === "string" && bytes(raw) <= MAX_BYTES);
@@ -134,7 +264,8 @@
     const activeId = parsed.activeId;
     const active = items.find(r => r.id === activeId);
     check(activeId === null || active);
-    return {items, collections, activeId, selected: selection(parsed.selected, active)};
+    return {items,collections,activeId,selected:selection(parsed.selected,active),
+      ...(has(parsed,"reader") ? {reader:readerSettings(parsed.reader)} : {})};
   }
 
   function pack(next, notes, remote) {
@@ -266,7 +397,7 @@
 
     function current() {
       const {items, collections, activeId, selected} = state;
-      return {items, collections, activeId, selected};
+      return {items,collections,activeId,selected,...(state.reader ? {reader:state.reader} : {})};
     }
 
     function load() {
@@ -328,6 +459,8 @@
             return true;
           }
           raw = pack(next, notes, remote);
+          check(next.reader === base.reader || next.items.length === base.items.length,
+            "Для настроек профиля не хватает места. Сохранённые результаты не удалены.");
         } catch (error) {
           publish(base, [error instanceof Invalid ? error.message : invalid]);
           return false;
@@ -411,8 +544,53 @@
           publish(blank());
         } else win.removeEventListener?.("storage", onStorage);
       },
-      context() {
+      reader: () => projection(state),
+      readerRequest(author) {
+        const p = projection(state);
+        if (author !== undefined && author !== null) {
+          author = p.authors.find(a => a.name === author.name);
+          if (!author) return null;
+        }
+        return profileOperation(p, author === undefined ? p.authors[0] : author);
+      },
+      setReader(patch) {
+        return mutate(next => {
+          check(isObject(patch) && Object.keys(patch).every(k => k === "level" || k === "enabled"));
+          next.reader = readerSettings({...emptyReader(),...next.reader,...patch});
+        });
+      },
+      markRead(id, value) {
+        return mutate(next => {
+          check(editionOK(id) && typeof value === "boolean");
+          const r = next.reader || emptyReader();
+          const read = new Set(r.read);
+          if (value) read.add(id); else read.delete(id);
+          next.reader = readerSettings({...r,read:[...read]});
+        });
+      },
+      markKnown(words, value) {
+        return mutate(next => {
+          check(typeof value === "boolean");
+          const r = next.reader || emptyReader();
+          const known = new Set(r.known);
+          for (const w of wordList(words).map(readerWord)) {
+            if (value) known.add(w); else known.delete(w);
+          }
+          next.reader = readerSettings({...r,known:[...known]});
+        });
+      },
+      resetReader() {
+        return mutate(next => {
+          check(encode(next.reader) === encode(state.reader),
+            "Профиль изменён в другой вкладке. Проверьте его перед сбросом.");
+          next.reader = {...emptyReader(),enabled:false};
+        });
+      },
+      context(question, operation) {
         const item = state.items.find(i => i.id === state.activeId);
+        if (operation?.action === "reader") return {version:1,source:null,...operation};
+        const personal = !operation && readerContext(state,question,item);
+        if (personal) return personal;
         const source = item ? {id: item.id, words: [...item.words], scope: copyScope(item.scope)} : null;
         return {version: 1, source, selected: [...state.selected]};
       },
