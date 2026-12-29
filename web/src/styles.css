@@ -13,6 +13,12 @@ h1 { font-size: 1.4rem; }
 }
 .query-form button { padding: 0.55rem 1rem; font-size: 1rem; cursor: pointer; }
 .data-only { display: flex; gap: 0.3rem; align-items: center; font-size: 0.9rem; opacity: 0.85; }
+.live-status { display: grid; grid-template-columns: 1fr auto; gap: 0.35rem 1rem;
+  margin: 1rem 0; padding: 0.7rem 0.9rem; border-left: 3px solid #3a7bd5;
+  background: #3a7bd511; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.live-status .plan { grid-column: 1 / -1; font-size: 0.9rem; opacity: 0.8; }
+.answer, .result-table { overflow-x: auto; }
+.tables { grid-template-columns: minmax(0, 1fr); }
 
 .error-banner { margin: 1rem 0; padding: 0.6rem 0.9rem; border: 1px solid #d33; border-radius: 6px; color: #d33; }
 .notice { margin: 1rem 0; padding: 0.5rem 0.9rem; border: 1px solid #c903; border-radius: 6px; opacity: 0.8; font-size: 0.9rem; }

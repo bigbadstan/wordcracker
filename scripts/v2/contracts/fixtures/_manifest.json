@@ -15,7 +15,7 @@
       "path": "v2/contracts/fixtures/scripts.learning_tools.affinity_by_book.json",
       "size_bytes": 9472,
       "status": "ok",
-      "v1_fingerprint": "b37ce3bb9bc7",
+      "v1_fingerprint": "09270f90645a",
       "v1_qualname": "scripts.learning_tools.affinity_by_book"
     },
     {
@@ -47,7 +47,7 @@
       "path": "v2/contracts/fixtures/scripts.rag_tools.affinity_by_author.json",
       "size_bytes": 1290,
       "status": "ok",
-      "v1_fingerprint": "2a62e0265c5a",
+      "v1_fingerprint": "98d72e773016",
       "v1_qualname": "scripts.rag_tools.affinity_by_author"
     },
     {
@@ -199,7 +199,7 @@
       "path": "v2/contracts/fixtures/scripts.rag_tools.top_ngrams_by_book.json",
       "size_bytes": 1238,
       "status": "ok",
-      "v1_fingerprint": "3c97db0c76e9",
+      "v1_fingerprint": "e815bea4c0e8",
       "v1_qualname": "scripts.rag_tools.top_ngrams_by_book"
     },
     {
@@ -239,7 +239,7 @@
       "path": "v2/contracts/fixtures/scripts.rag_tools.word_freq_timeline.json",
       "size_bytes": 3258,
       "status": "ok",
-      "v1_fingerprint": "2a8768667699",
+      "v1_fingerprint": "f0bed1012a26",
       "v1_qualname": "scripts.rag_tools.word_freq_timeline"
     },
     {

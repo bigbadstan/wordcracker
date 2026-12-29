@@ -895,6 +895,8 @@ def top_ngrams_by_book(pg_id: str, n: int = 1, top: int = 20,
     stopword / clean-token filtering is IDENTICAL to `top_ngrams_by_author`
     (shared STOPWORDS set + `_is_clean_token`), so a book's top-words and an
     author's top-words are computed by the same rules — no divergent mislabel.
+    For a single word with no POS restriction, unfiltered_top_one also
+    reports the most frequent word including stopwords, if any words exist.
 
     NOTE: this is kept as a SEPARATE function rather than refactoring
     `top_ngrams_by_author`'s inner `_scan_one` out to module scope, so adding
@@ -933,6 +935,7 @@ def top_ngrams_by_book(pg_id: str, n: int = 1, top: int = 20,
         # Per-book n-gram count — mirrors `_scan_one` in top_ngrams_by_author
         # (same _is_clean_token + STOPWORDS rules → book/author parity).
         counter: Counter = Counter()
+        unfiltered = Counter() if n == 1 and top == 1 and not pos_filter else None
         total_ngrams = 0
         if len(toks) >= n:
             if n == 1:
@@ -943,7 +946,11 @@ def top_ngrams_by_book(pg_id: str, n: int = 1, top: int = 20,
                 grams = zip(toks, toks[1:], toks[2:])
             for g in grams:
                 pieces = (g,) if n == 1 else g
-                if not all(_is_clean_token(p) for p in pieces):
+                clean = all(_is_clean_token(p) for p in pieces)
+                # Include English one-letter words only in the raw count.
+                if unfiltered is not None and (clean or g in {"a", "i"}):
+                    unfiltered[g] += 1
+                if not clean:
                     continue
                 if all(p in STOPWORDS for p in pieces):
                     continue
@@ -969,6 +976,9 @@ def top_ngrams_by_book(pg_id: str, n: int = 1, top: int = 20,
             "total_ngrams": total_ngrams,
             "top":          [{"ngram": ng, "count": c} for ng, c in top_pairs],
         }
+        if unfiltered:
+            word, count = unfiltered.most_common(1)[0]
+            out["unfiltered_top_one"] = {"ngram": word, "count": count}
         _log(f"top_ngrams_by_book({pg_id},n={n}) done in "
              f"{time.perf_counter()-t0:.2f}s, {total_ngrams:,} ngrams")
         return out
@@ -1768,6 +1778,183 @@ def book_readability(pg_id: str, sample_chars: int = 200_000) -> dict:
 
 
 # ============================ TOOL 10: word_freq_timeline ============================
+def _timeline_batch(files, targets, check_deadline):
+    """Sum a bounded group of TSV files for one period, scanning each record once.
+
+    On the normal corpus path every nonempty book contains only positive
+    counts. Parse in one Arrow batch so we pay setup once, not per book.
+    If that invariant fails, recover exact per-book denominators using
+    the historical parser on the same buffers, without rereading files.
+    """
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    import pyarrow.csv as arrow_csv
+
+    check_deadline()
+    data = b"\n".join(raw for raw, _ in files)
+    try:
+        table = arrow_csv.read_csv(
+            pa.BufferReader(data),
+            read_options=arrow_csv.ReadOptions(column_names=["word", "n"], use_threads=False),
+            parse_options=arrow_csv.ParseOptions(
+                delimiter="\t", quote_char=False, ignore_empty_lines=False,
+            ),
+            convert_options=arrow_csv.ConvertOptions(
+                column_types={"word": pa.string(), "n": pa.int64()}, null_values=[],
+            ),
+        )
+    except pa.ArrowInvalid:
+        table = None
+    if table is not None and len(table) and not data.startswith(b"\xef\xbb\xbf"):
+        counts = table["n"]
+        bounds = pc.min_max(counts).as_py()
+        if bounds["min"] > 0 and bounds["max"] <= (2**63 - 1) // len(table):
+            selected = table.filter(pc.is_in(table["word"], value_set=targets))
+            hits = Counter()
+            for word, n in zip(selected["word"].to_pylist(), selected["n"].to_pylist()):
+                hits[word] += n
+            return len(files), sum(pub for _, pub in files), pc.sum(counts).as_py(), hits
+
+    # Legacy TSVs may have blank lines, extra columns or zero-count books.
+    # Invalid numeric values are errors, never evidence of zero frequency.
+    words = set(targets.to_pylist())
+    hits = Counter()
+    used = with_pub = total = 0
+    for raw, pub in files:
+        check_deadline()
+        n = 0
+        book_hits = Counter()
+        for i, line in enumerate(raw.decode("utf8").replace("\r\n", "\n").replace("\r", "\n").split("\n")):
+            if not i % 8192:
+                check_deadline()
+            parts = line.split("\t")
+            if len(parts) != 2:
+                continue
+            count = int(parts[1])
+            if count < 0:
+                raise ValueError("negative token count")
+            n += count
+            if parts[0] in words:
+                book_hits[parts[0]] += count
+        if n:
+            used += 1
+            with_pub += pub
+            total += n
+            hits.update(book_hits)
+    return used, with_pub, total, hits
+
+
+def _timeline_files(group, check_deadline):
+    """Group by byte size as well as book count to bound temporary memory."""
+    size = 0
+    files = []
+    for pg, is_pub in group[["id", "pub"]].itertuples(index=False, name=None):
+        check_deadline()
+        try:
+            raw = _counts_path(pg).read_bytes().rstrip(b"\r\n")
+        except FileNotFoundError:
+            continue
+        if not raw:
+            continue
+        files.append((raw, is_pub))
+        size += len(raw)
+        if size >= 2**20 or len(files) >= 128:
+            yield files
+            files = []
+            size = 0
+    if files:
+        yield files
+
+
+def _timeline_scan(words, bucket_years, min_books_per_bucket, lang, basis,
+                   year_from=None, year_to=None):
+    """One shared denominator and a single counts-file pass for all words."""
+    import pyarrow as pa
+    try:
+        from scripts.v2.budget import check_deadline
+    except ImportError:  # standalone rag_tools import
+        from v2.budget import check_deadline
+
+    check_deadline()
+    lower = 1500 if year_from is None else max(1500, year_from)
+    upper = 2030 if year_to is None else min(2030, year_to)
+    frame = _metadata_df()
+    frame = frame[_lang_mask(frame, lang)]
+    proxy = pd.to_numeric(frame["authoryearofbirth"], errors="coerce") + 30
+    pub = (pd.to_numeric(frame["pub_year"], errors="coerce") if "pub_year" in frame
+           else pd.Series(float("nan"), index=frame.index))
+    if basis == "pub_year":
+        axis = pub
+        label = "pub_year (Open Library, real publication year)"
+    elif basis == "birth":
+        axis = proxy
+        label = "authoryearofbirth + 30 (writing prime proxy)"
+    else:
+        axis = pub.fillna(proxy)
+        label = "pub_year when known (OL enrichment), otherwise authoryearofbirth + 30"
+
+    mask = axis.between(lower, upper)
+    selected = frame.loc[mask, ["id"]].copy()
+    selected["period"] = (axis[mask] // bucket_years * bucket_years).astype(int)
+    selected["pub"] = pub[mask].notna() if basis != "birth" else False
+    terms = [w.strip().lower() for w in words]
+    targets = pa.array(list(dict.fromkeys(terms)), type=pa.string())
+    series = [{"word": w, "timeline": []} for w in words]
+    used = published = reported = tokens = 0
+    coverage = {}
+    for start, group in selected.groupby("period", sort=True):
+        check_deadline()
+        books = denom = 0
+        occurrences = Counter()
+        for files in _timeline_files(group, check_deadline):
+            count, known, total, hits = _timeline_batch(files, targets, check_deadline)
+            books += count
+            published += known
+            denom += total
+            occurrences.update(hits)
+        start = int(start)
+        coverage[start] = books
+        used += books
+        tokens += denom
+        if books < min_books_per_bucket or not denom:
+            continue
+        reported += books
+        end = start + bucket_years - 1
+        if year_from is not None:
+            start = max(start, lower)
+        if year_to is not None:
+            end = min(end, upper)
+        for entry, term in zip(series, terms):
+            hits = occurrences[term]
+            entry["timeline"].append({
+                "period": f"{start}-{end}", "books": books, "total_tokens": denom,
+                "occurrences": hits, "per_million": round(1_000_000 * hits / denom, 2),
+            })
+
+    check_deadline()
+    first = lower // bucket_years * bucket_years
+    last = upper // bucket_years * bucket_years
+    if year_from is None:
+        first = min(coverage, default=last + bucket_years)
+    if year_to is None:
+        last = max(coverage, default=first - bucket_years)
+    gaps = [
+        {"bucket_start": max(start, lower) if year_from is not None else start,
+         "bucket_end": min(start + bucket_years - 1, upper) if year_to is not None else start + bucket_years - 1,
+         "books": coverage.get(start, 0)}
+        for start in range(first, last + 1, bucket_years)
+        if coverage.get(start, 0) < min_books_per_bucket
+    ]
+    return {
+        "words": words, "bucket_years": bucket_years, "basis": basis, "axis_basis": label,
+        "year_from": year_from, "year_to": year_to, "min_books_per_bucket": min_books_per_bucket,
+        "books_matched": len(selected), "books_used": used, "books_missing": len(selected) - used,
+        "books_reported": reported, "books_with_pub_year": published,
+        "books_with_proxy": used - published, "total_tokens": tokens,
+        "missing_periods": gaps, "timelines": series,
+    }
+
+
 def word_freq_timeline(word: str, bucket_years: int = 25,
                       min_books_per_bucket: int = 3,
                       lang: str = "en",
@@ -1791,68 +1978,13 @@ def word_freq_timeline(word: str, bucket_years: int = 25,
     if not word_lc:
         return {"error": "word required"}
     try:
-        df = _metadata_df()
-        mask_lang = _lang_mask(df, lang)
-        df = df[mask_lang].copy()
-        birth = pd.to_numeric(df["authoryearofbirth"], errors="coerce")
-        birth_proxy = birth + 30  # writing prime
-        pub = pd.to_numeric(df.get("pub_year"), errors="coerce") \
-            if "pub_year" in df.columns else pd.Series([pd.NA] * len(df), index=df.index)
-
-        if basis == "pub_year":
-            df["axis_year"] = pub
-            axis_label = "pub_year (Open Library, real publication year)"
-        elif basis == "birth":
-            df["axis_year"] = birth_proxy
-            axis_label = "authoryearofbirth + 30 (writing prime proxy)"
-        else:  # auto
-            df["axis_year"] = pub.fillna(birth_proxy)
-            axis_label = ("pub_year when known (OL enrichment), "
-                          "otherwise authoryearofbirth + 30")
-
-        df = df[(df["axis_year"] >= 1500) & (df["axis_year"] <= 2030)]
-        df["period_start"] = (df["axis_year"] // bucket_years * bucket_years).astype(int)
-
-        buckets: dict = {}
-        for period, group in df.groupby("period_start"):
-            tok_total = 0
-            occurrences = 0
-            books_used = 0
-            for pg in group["id"]:
-                f = _counts_path(pg)
-                if not f.exists():
-                    continue
-                book_total = 0
-                book_word = 0
-                with open(f, encoding="utf-8") as fh:
-                    for line in fh:
-                        parts = line.rstrip("\n").split("\t")
-                        if len(parts) != 2:
-                            continue
-                        w, c = parts[0], int(parts[1])
-                        book_total += c
-                        if w == word_lc:
-                            book_word += c
-                if book_total:
-                    tok_total += book_total
-                    occurrences += book_word
-                    books_used += 1
-            if books_used >= min_books_per_bucket and tok_total:
-                buckets[int(period)] = {
-                    "period":   f"{int(period)}-{int(period)+bucket_years-1}",
-                    "books":    books_used,
-                    "total_tokens":  tok_total,
-                    "occurrences":   occurrences,
-                    "per_million":   round(1_000_000 * occurrences / tok_total, 2),
-                }
-        timeline = [buckets[k] for k in sorted(buckets)]
+        scan = _timeline_scan([word_lc], bucket_years, min_books_per_bucket, lang, basis)
         return {
-            "word": word_lc,
-            "bucket_years": bucket_years,
-            "basis":     basis,
-            "axis_basis": axis_label,
-            "timeline": timeline,
+            "word": word_lc, "bucket_years": bucket_years, "basis": basis,
+            "axis_basis": scan["axis_basis"], "timeline": scan["timelines"][0]["timeline"],
         }
+    except TimeoutError:
+        raise
     except Exception as e:
         return {"error": "word_freq_timeline failed", "details": str(e)}
     finally:

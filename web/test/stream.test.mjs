@@ -92,3 +92,66 @@ test("data_only allows empty final text and complete tables", async () => {
   assert.equal(state().answer, "");
   assert.deepEqual(state().tables, [table]);
 });
+
+test("data-only word lists are available on the next textual follow-up", async () => {
+  const table = { tool: "words", columns: ["count", "token"], col_meta: { token: { kind: "word" } },
+    rows: [[8, "fog"], [4, "rain"], [1, "sun"]] };
+  globalThis.fetch = async () => new Response(done({ answer_md: "", data_only: true, tables: [table] }));
+  state().setDataOnly(true);
+  await state().send("слова");
+  state().setDataOnly(false);
+  let history;
+  globalThis.fetch = async (_, init) => {
+    history = JSON.parse(init.body).history;
+    return new Response(done());
+  };
+  await state().send("переведи эти слова");
+  assert.equal(history[0].content, "слова");
+  assert.equal(history[1].role, "assistant");
+  assert.equal(history[1].content, "| Слово | count |\n| --- | --- |\n| fog | 8 |\n| rain | 4 |\n| sun | 1 |");
+});
+
+test("successive UTF-8 turns retain the newest whole pairs within both limits", async () => {
+  for (const size of [6, 1800]) {
+    state().clearHistory();
+    const text = "я".repeat(size) + "\n\"";
+    const expected = [];
+    for (let i = 0; i < 30; i++) {
+      globalThis.fetch = async (_, init) => {
+        const { history } = JSON.parse(init.body);
+        assert.deepEqual(history, expected.slice(-history.length));
+        assert.equal(history.length % 2, 0);
+        if (i) assert.ok(history.length >= 2);
+        assert.ok(history.length <= 50);
+        assert.ok(Buffer.byteLength(JSON.stringify(history)) + 4 * history.length <= 65536);
+        return new Response(done({ answer_md: text + i }));
+      };
+      await state().send("вопрос " + i);
+      assert.equal(state().status, "done");
+      expected.push({role:"user",content:"вопрос " + i},{role:"assistant",content:text + i});
+    }
+  }
+});
+
+test("a partial answer stays labelled, a budget stop never enters history", async () => {
+  globalThis.fetch = async () => new Response(frame("trace", {kind:"critic",status:"checked",verified:true})
+    + done({ partial:true }));
+  await state().send("words");
+  assert.equal(state().partial, true);
+  assert.equal(state().history.length, 2);
+  globalThis.fetch = async () => new Response(done({stop_reason:"max_iterations", partial:true}));
+  await state().send("translate");
+  assert.match(state().error, /лимит/);
+  assert.equal(state().history.length, 2);
+  globalThis.fetch = async () => new Response(done());
+  await state().send("retry");
+  assert.equal(state().partial, false);
+  assert.equal(state().history.length, 4);
+});
+
+test("a trace budget event cannot be upgraded to successful completion", async () => {
+  globalThis.fetch = async () => new Response(frame("trace", {kind:"budget_exceeded"}) + done());
+  await state().send("budget");
+  assert.equal(state().status, "error");
+  assert.deepEqual(state().history, []);
+});

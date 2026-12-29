@@ -121,15 +121,19 @@ PAGE = r"""<!doctype html>
   details.trace summary { cursor:pointer; user-select:none; }
   details.trace pre { background:#1a1d22; padding:8px; border-radius:4px;
                       overflow-x:auto; font-size:11px; max-height:200px; }
-  .live-status { color:#888; font-size:13px; padding:6px 0; }
+  .live-status { color:#b7bec8; font-size:13px; padding:6px 0; }
+  .live-status .steps { max-height:9rem; overflow:auto; margin-top:6px; }
+  .live-status .think, .live-status .plan { overflow-wrap:anywhere; }
   .live-status .row { display:flex; gap:8px; align-items:baseline; margin-bottom:4px;
                       font-family:ui-monospace,monospace; font-size:12px; }
   .live-status .row .ico { width:18px; }
   .live-status .row.run    .ico::after { content:"⏳"; animation:spin 1.5s linear infinite; display:inline-block; }
   .live-status .row.ok     .ico::after { content:"✅"; }
   .live-status .row.fail   .ico::after { content:"❌"; }
-  .live-status .row .args  { color:#666; }
-  .live-status .row .ms    { margin-left:auto; color:#7ed321; font-variant-numeric:tabular-nums; }
+  .live-status .row .args  { color:#bbc2cd; overflow-wrap:anywhere; }
+  .live-status .row .ms    { margin-left:auto; font-variant-numeric:tabular-nums; }
+  .live-status .row.fail, .partial-note { color:#ffc172; }
+  .msg.assistant.partial { border-color:#ffc172; }
   .live-status .iter       { color:#50e3c2; font-size:11px; margin-top:6px; }
   .live-status .think      { color:#50e3c2; }
   .live-status .think::after { content:"…"; animation:dots 1.2s steps(4) infinite; }
@@ -319,11 +323,12 @@ const HIST_MAX_BYTES = 200 * 1024;
 const HIST_MAX_TURNS = 50;
 const REQUEST_LIMIT = 64 * 1024;
 function chatPayload(question, history) {
-  const turns = history.slice(-HIST_MAX_TURNS);
+  const turns = history.slice(-HIST_MAX_TURNS).map(({role, content}) => ({role, content}));
   let body = JSON.stringify({question, history: turns});
-  while (turns.length && composerByteSize(body) > REQUEST_LIMIT) {
-    turns.shift();
-    if (turns[0]?.role === 'assistant') turns.shift();
+  // clean_history uses JSON separators with spaces (+4 per turn).
+  while (turns.length && (composerByteSize(body) > REQUEST_LIMIT ||
+         composerByteSize(JSON.stringify(turns)) + 4 * turns.length > REQUEST_LIMIT)) {
+    turns.splice(0, 2);
     body = JSON.stringify({question, history: turns});
   }
   return body;
@@ -333,10 +338,28 @@ function chatPayload(question, history) {
 let transcript = [];
 try {
   const saved = JSON.parse(localStorage.getItem(HKEY));
-  if (Array.isArray(saved)) transcript = saved.filter(m =>
-    (m?.role === 'assistant' || m?.role === 'user') && typeof m.content === 'string'
-  );
+  if (Array.isArray(saved)) {
+    for (let i = 1; i < saved.length; i++) {
+      const user = saved[i-1], reply = saved[i];
+      if (user?.role === 'user' && reply?.role === 'assistant' &&
+          typeof user.content === 'string' && user.content.trim() &&
+          typeof reply.content === 'string' && reply.content.trim()) {
+        transcript.push({role:'user', content:user.content},
+          {role:'assistant', content:reply.content, partial:reply.partial === true});
+      }
+    }
+    transcript = transcript.slice(-HIST_MAX_TURNS);
+  }
 } catch { /* empty transcript */ }
+function readSetting(key) {
+  try { return localStorage.getItem(key); } catch { return null; }
+}
+function writeSetting(key, value) {
+  try {
+    if (value === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, value);
+  } catch { /* Storage may be disabled. Keep the current tab usable. */ }
+}
 function loadHistory() {
   return transcript.slice();
 }
@@ -362,7 +385,7 @@ function saveHistory(h) {
     try {
       localStorage.setItem(HKEY, _serialize(clipped.slice(-4)));
     } catch {
-      localStorage.removeItem(HKEY);
+      writeSetting(HKEY, null);
     }
   }
 }
@@ -370,7 +393,7 @@ function clearHistory() {
   if (confirm('Очистить историю?')) {
     activeRequest?.abort();
     transcript = [];
-    localStorage.removeItem(HKEY);
+    writeSetting(HKEY, null);
     log.innerHTML = '';
     document.getElementById('suggestions').classList.remove('force-show');
     renderSuggestions();
@@ -397,11 +420,18 @@ function toggleHints() {
   host.classList.add('force-show');
 }
 
-function render(role, text, extras) {
+function render(role, text, extras, partial = false) {
   const div = document.createElement('div');
   div.className = 'msg ' + role;
   if (role === 'assistant') {
     renderAnswer(div, text);
+    if (partial) {
+      div.classList.add('partial');
+      const note = document.createElement('div');
+      note.className = 'partial-note';
+      note.textContent = 'Ответ частичный. Часть дополнительных данных недоступна.';
+      div.prepend(note);
+    }
     if (extras) {
       const meta = document.createElement('div');
       meta.className = 'meta-row';
@@ -466,18 +496,19 @@ async function submit(text) {
   live.className = 'msg assistant';
   const status = document.createElement('div');
   status.className = 'live-status';
-  status.innerHTML = '<div class=think>думаю</div>';
+  status.innerHTML = '<div class=think role=status>Составляю план</div><div class=plan></div><div class=steps></div>';
+  const stepsLog = status.querySelector('.steps');
   live.appendChild(status);
   log.appendChild(live);
   log.scrollTop = log.scrollHeight;
 
   const t0 = Date.now();
-  const timer = setInterval(() => {
-    const el = status.querySelector('.think');
-    if (el) el.textContent = 'думаю (' + ((Date.now()-t0)/1000).toFixed(1) + 's)';
-  }, 200);
-
-  const toolRows = {};   // name → row element (last-pending)
+  let phase = 'Составляю план', total = 0, skipped = 0, incomplete = false;
+  const update = () => {
+    status.querySelector('.think').textContent = phase + ' · ' + Math.floor((Date.now()-t0)/1000) + ' с';
+  };
+  const timer = setInterval(update, 1000);
+  const toolRows = new Map();
   const tools = [];
   let intentLabel = null;        // captured from {event:'intent'} early in stream
   let intentConfidence = null;   // confidence value from same event
@@ -511,33 +542,55 @@ async function submit(text) {
         const ev = JSON.parse(raw.slice(5));
         if (!ev || typeof ev.event !== 'string') throw new Error('Invalid event');
         switch (ev.event) {
-          case 'start':
-            status.querySelector('.think').textContent = 'думаю';
+          case 'plan':
+          case 'v4_plan': {
+            const steps = Array.isArray(ev.steps) ? ev.steps : [];
+            total = ev.total || steps.length;
+            const names = [...new Set(steps.map(s => s.tool))];
+            status.querySelector('.plan').textContent = 'План · шагов ' + total + ' · ' + names.join(' → ');
+            phase = 'Начинаю поиск';
+            break;
+          }
+          case 'tool_skip':
+            skipped++;
+            phase = 'Шаг пропущен · ' + ev.name;
+            break;
+          case 'budget_exceeded':
+            streamError = true;
+            phase = 'Достигнут лимит, собираю доступные данные';
             break;
           case 'iter': {
             const row = document.createElement('div');
             row.className = 'iter';
             row.textContent = '— iteration ' + ev.n + ' —';
-            status.appendChild(row);
+            stepsLog.appendChild(row);
             break;
           }
           case 'tool_call': {
+            total = ev.total || total;
+            const n = (ev.step_idx ?? (tools.length + skipped)) + 1;
+            const subject = ev.args?.word ?? ev.args?.lemma ?? ev.args?.pg_id;
+            phase = 'Шаг ' + n + (total ? ' из ' + total : '') + ' · ' + ev.name +
+              (subject ? ' · ' + String(subject).slice(0, 80) : '');
             const row = document.createElement('div');
             row.className = 'row run';
             row.innerHTML = '<span class=ico></span><b></b><span class=args></span>';
             row.querySelector('b').textContent = ev.name;
             row.querySelector('.args').textContent =
-              ' ' + JSON.stringify(ev.args).slice(0, 80);
-            status.appendChild(row);
-            toolRows[ev.name] = row;
+              ' ' + JSON.stringify(ev.args || {}).slice(0, 80);
+            stepsLog.appendChild(row);
+            toolRows.set(ev.name, row);
             tools.push({name: ev.name, args: ev.args});
             break;
           }
           case 'tool_result': {
-            const row = toolRows[ev.name];
+            const row = toolRows.get(ev.name);
+            incomplete ||= ev.ok !== true;
+            phase = ev.ok === true ? 'Обрабатываю данные' : 'Шаг не выполнен · ' + ev.name;
             if (row) {
               row.classList.remove('run');
-              row.classList.add(ev.ok === false ? 'warn' : 'ok');
+              row.classList.add(ev.ok === true ? 'ok' : 'fail');
+              toolRows.delete(ev.name);
               const ms = document.createElement('span'); ms.className = 'ms';
               ms.textContent = ev.ms + ' ms';
               row.appendChild(ms);
@@ -550,33 +603,53 @@ async function submit(text) {
             intentConfidence = ev.confidence;
             // Update the live-status header so the user sees the planner
             // verdict immediately.
-            const ihint = status.querySelector('.think');
-            if (ihint) ihint.textContent = 'planner: ' + ev.label;
+            phase = 'Составляю план · ' + ev.label;
             break;
           case 'critic':
             criticInfo = ev;
+            phase = 'Завершаю проверку';
             break;
           case 'answer':
             answerText = ev.text;
             break;
           case 'done':
             final = ev;
-            if (ev.stop_reason && ev.stop_reason !== 'complete') streamError = true;
+            if ((ev.stop_reason && ev.stop_reason !== 'complete') || toolRows.size) streamError = true;
+            incomplete ||= ev.partial === true || (Array.isArray(ev.tool_calls) && ev.tool_calls.some(t => t.ok === false));
             break;
           case 'error':
             streamError = true;
             break;
         }
+        update();
+        stepsLog.scrollTop = stepsLog.scrollHeight;
+        log.scrollTop = log.scrollHeight;
         if (final) break;
       }
     }
 
+    if (final?.stop_reason === 'max_iterations' && (typeof answerText !== 'string' || !answerText.trim())) {
+      live.remove();
+      renderError('Достигнут лимит времени или шагов. Попробуйте сузить запрос.', text);
+      return;
+    }
     if (!final || typeof answerText !== 'string' || !answerText.trim()) {
       throw new Error('Missing final answer');
     }
     // upgrade the live block to the proper assistant bubble
     clearInterval(timer);
     renderAnswer(live, answerText);
+    if (streamError || incomplete) {
+      live.classList.add('partial');
+      const warning = document.createElement('div');
+      warning.className = 'partial-note';
+      warning.setAttribute('role', 'status');
+      warning.textContent = final.stop_reason === 'max_iterations'
+        ? 'Ответ неполный. Достигнут лимит времени или шагов.'
+        : streamError ? 'Ответ неполный. Не удалось завершить запрос.'
+        : 'Ответ частичный. Часть дополнительных данных недоступна.';
+      live.prepend(warning);
+    }
 
     // Sprint 10 badges row: engine / intent / critic / copy button.
     const badges = document.createElement('div');
@@ -589,7 +662,7 @@ async function submit(text) {
       b.className = 'badge intent'; b.textContent = 'intent: ' + intentLabel;
       badges.appendChild(b);
     }
-    if (criticInfo && !streamError) {
+    if (criticInfo && !streamError && !incomplete) {
       const b = document.createElement('span');
       const clean = criticInfo.status === 'checked' && criticInfo.verified === true && !criticInfo.issues_flagged;
       const exact = criticInfo.source === 'evidence';
@@ -697,14 +770,14 @@ async function submit(text) {
         det.innerHTML = '<summary>tool trace</summary>';
         const pre = document.createElement('pre');
         pre.textContent = final.tool_calls.map(tc =>
-          `· ${tc.name}(${JSON.stringify(tc.args)})\n  → ${tc.result_summary}`
+          `· ${tc.name}(${JSON.stringify(tc.args)})\n  → ${tc.ok === false ? 'Шаг не выполнен' : tc.result_summary}`
         ).join('\n\n');
         det.appendChild(pre);
         live.appendChild(det);
       }
     }
     if (!streamError) {
-      history.push({role: 'assistant', content: answerText});
+      history.push({role: 'assistant', content: answerText, partial: incomplete});
       saveHistory(history);
     } else {
       renderError('Ответ неполный и не добавлен в историю.', text);
@@ -803,19 +876,19 @@ function hideSuggestionsOnSubmit() {
 // v2.8: progressive help overlay after N consecutive clarify responses.
 const CLARIFY_KEY = 'wordcracker_clarify_streak';
 function bumpClarify() {
-  const n = (parseInt(localStorage.getItem(CLARIFY_KEY) || '0', 10) + 1);
-  localStorage.setItem(CLARIFY_KEY, String(n));
+  const n = (parseInt(readSetting(CLARIFY_KEY) || '0', 10) + 1);
+  writeSetting(CLARIFY_KEY, String(n));
   if (n >= 3) {
     document.getElementById('help-overlay').style.display = 'block';
   }
 }
 function resetClarifyStreak() {
-  localStorage.setItem(CLARIFY_KEY, '0');
+  writeSetting(CLARIFY_KEY, '0');
   document.getElementById('help-overlay').style.display = 'none';
 }
 function dismissHelp() {
   document.getElementById('help-overlay').style.display = 'none';
-  localStorage.setItem(CLARIFY_KEY, '0');
+  writeSetting(CLARIFY_KEY, '0');
 }
 function useExample(text) {
   dismissHelp();
@@ -861,16 +934,16 @@ setInterval(refreshStats, 10000);
 const ONB_KEY = 'wordcracker_onboarded_v1';
 function dismissOnboarding() {
   document.getElementById('onboarding-overlay').style.display = 'none';
-  localStorage.setItem(ONB_KEY, '1');
+  writeSetting(ONB_KEY, '1');
   q.focus();
 }
-if (!localStorage.getItem(ONB_KEY) && loadHistory().length === 0) {
+if (!readSetting(ONB_KEY) && loadHistory().length === 0) {
   document.getElementById('onboarding-overlay').style.display = 'flex';
 }
 
 // restore history
 for (const m of loadHistory()) {
-  render(m.role, m.content);
+  render(m.role, m.content, null, m.partial);
 }
 renderSuggestions();
 
@@ -1063,6 +1136,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _stream_chat(self, payload):
         """SSE endpoint — pump ask_stream events to the client."""
+        question, history, err = self._sanitize_chat_payload(payload)
+        if err:
+            return self._send(400, json.dumps({"error": err}), "application/json")
         try:
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -1072,23 +1148,16 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             return  # client already gone before we wrote a byte
 
-        question, history, err = self._sanitize_chat_payload(payload)
-        if err:
-            try:
-                msg = json.dumps({"event": "error", "message": err},
-                                 ensure_ascii=False)
-                self.wfile.write(f"data: {msg}\n\n".encode("utf-8"))
-            except (BrokenPipeError, ConnectionResetError):
-                pass
-            return
         # Sprint 22+ alpha6 (Round 13 B1) — SSE keep-alive heartbeat.
         # Long tool calls (~60-120s for heavy queries) used to silently
         # drop the connection because no event fired during the wait,
         # and nginx/CF closed the idle stream. Wrap the generator in
-        # a queue+thread: main loop pulls with 20s timeout and writes
+        # a queue+thread: a short heartbeat also detects disconnect
+        # during a long tool call. The main loop writes an
         # SSE comment `:keepalive\n\n` on timeout. Comments don't
         # trigger client `onmessage` so the UI stays clean.
         import queue, threading
+        from scripts.api_loop import final_status, public_event
         ev_q: queue.Queue = queue.Queue()
         SENTINEL = object()
         # S-P2b — set on client disconnect so the producer thread closes
@@ -1110,11 +1179,13 @@ class Handler(BaseHTTPRequestHandler):
 
         saw_answer = False
         failed = False
+        optional_miss = False
+        pending = 0
         budget_exceeded = False
         try:
             while True:
                 try:
-                    ev = ev_q.get(timeout=20)
+                    ev = ev_q.get(timeout=2)
                 except queue.Empty:
                     # Keep connection alive while a tool runs > 20s.
                     try:
@@ -1132,8 +1203,9 @@ class Handler(BaseHTTPRequestHandler):
                 if isinstance(ev, dict) and "_producer_error" in ev:
                     raise ev["_producer_error"]
                 kind = ev.get("event")
-                if kind in ("thinking", "reasoning", "reasoning_content"):
+                if kind in ("thinking", "reasoning", "reasoning_content", "render_token"):
                     continue
+                ev = public_event(ev)
                 if kind == "answer":
                     saw_answer = isinstance(ev.get("text"), str) and bool(ev["text"].strip())
                 elif kind == "error":
@@ -1142,13 +1214,19 @@ class Handler(BaseHTTPRequestHandler):
                           "message": "Не удалось завершить запрос."}
                 elif kind == "budget_exceeded":
                     budget_exceeded = True
-                elif kind == "tool_result" and not ev.get("ok") and ev.get("optional") is not True:
-                    failed = True
+                elif kind == "tool_call":
+                    pending += 1
+                elif kind == "tool_result":
+                    pending = max(0, pending - 1)
+                    if ev.get("ok") is not True:
+                        if ev.get("optional") is True:
+                            optional_miss = True
+                        else:
+                            failed = True
                 elif kind == "done":
-                    if not saw_answer:
-                        raise EOFError("pipeline ended without an answer")
-                    if failed or budget_exceeded:
-                        ev = {**ev, "stop_reason": "tool_error" if failed else "max_iterations"}
+                    ev.update(final_status(ev, budget=budget_exceeded,
+                                           failed=failed or pending or not saw_answer,
+                                           optional_miss=optional_miss))
                 line = "data: " + public_json(ev) + "\n\n"
                 try:
                     self.wfile.write(line.encode("utf-8"))
@@ -1171,7 +1249,7 @@ class Handler(BaseHTTPRequestHandler):
             }, ensure_ascii=False) + "\n\n"
             try:
                 self.wfile.write(payload.encode("utf-8"))
-                self.wfile.write(b'data: {"event":"done","stop_reason":"tool_error"}\n\n')
+                self.wfile.write(b'data: {"event":"done","stop_reason":"tool_error","partial":true}\n\n')
                 self.wfile.flush()
             except Exception:
                 pass
@@ -1296,7 +1374,11 @@ class Handler(BaseHTTPRequestHandler):
                               "application/json")
         t0 = time.time()
         try:
-            res = ask(question, history=history)
+            from scripts.api_loop import final_status, public_event
+            res = public_event(ask(question, history=history))
+            res = {**res, **final_status(
+                res, failed=not isinstance(res.get("answer"), str) or not res["answer"].strip(),
+                optional_miss=any(t.get("ok") is False for t in res.get("tool_calls", [])))}
         except Exception:
             return self._send(500, json.dumps({"error": "request failed"}),
                               "application/json")

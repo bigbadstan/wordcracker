@@ -27,7 +27,10 @@ Design notes:
 from __future__ import annotations
 
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
+from threading import Event
 from typing import Literal
 
 
@@ -190,6 +193,7 @@ class RequestBudget:
     # A single cold scan can take a minute even on an otherwise idle host.
     # Multi-step plans must retain the original, smaller shared envelope.
     scan_tool: str | None = None
+    cancel_event: Event | None = field(default=None, repr=False, compare=False)
 
     def remaining_s(self) -> float:
         """Seconds left in the envelope. Negative = already over budget;
@@ -207,12 +211,41 @@ class RequestBudget:
         wc = INTENT_BUDGETS_S.get(intent or "", DEFAULT_WALL_CLOCK_MAX_S)
         if (intent, single_tool) in {
             ("word_timeline", "word_freq_timeline"),
+            ("word_timeline", "word_freq_timelines"),
             ("period_vocab", "top_ngrams_by_author"),
         }:
             return cls(wall_clock_s=90.0, sized_for_intent=intent, scan_tool=single_tool)
         # Hard ceiling — never above 90s even for heavy composites.
         wc = min(wc, 90.0)
         return cls(wall_clock_s=wc, sized_for_intent=intent)
+
+
+_active_limits: ContextVar[tuple] = ContextVar("active_tool_limits", default=())
+
+
+def check_deadline() -> None:
+    """Cooperative checkpoint for scans, including non-main HTTP threads."""
+    for budget, end in _active_limits.get():
+        cancel = getattr(budget, "cancel_event", None)
+        if cancel is not None and cancel.is_set():
+            raise TimeoutError("request cancelled")
+        if ((budget is not None and budget.remaining_s() <= 0)
+                or (end is not None and time.perf_counter() >= end)):
+            raise TimeoutError("tool deadline exceeded")
+
+
+@contextmanager
+def tool_deadline(budget: RequestBudget | None, ceiling: float):
+    """Nest limits without detaching a child tool from its parent's deadline."""
+    end = time.perf_counter() + ceiling if ceiling > 0 else None
+    token = _active_limits.set((*_active_limits.get(), (budget, end)))
+    try:
+        check_deadline()
+        yield
+        # A tool can catch TimeoutError internally. Never cache a late result.
+        check_deadline()
+    finally:
+        _active_limits.reset(token)
 
 
 @dataclass

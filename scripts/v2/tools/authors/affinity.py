@@ -202,7 +202,7 @@ def _drop_author_self_name(author_regex: str, words: list[dict]) -> list[dict]:
     # surfaces g2/log_ratio in the view. exclude_stopwords (default) drops
     # closed-class function words so the top is content vocabulary, not
     # her/she/very. Bump invalidates cached pre-keyness / pre-stopword rows.
-    wrapper_version="v8-selector-cache",
+    wrapper_version="v9-filter-before-limit",
 )
 @v1_contract(v1_fn="scripts.rag_tools.affinity_by_author",
              schema=V1AffinityByAuthor)
@@ -214,7 +214,10 @@ def affinity_by_author(author_regex: str, top: int = 50,
                        exclude_stopwords: bool = True) -> ToolResult:
     from scripts.rag_tools import affinity_by_author as _v1
 
-    v1_kwargs = {"author_regex": author_regex, "top": top,
+    # Match the ordinary 30-word POS pool even for short lists. Apply
+    # the requested limit after the final capitalization check.
+    candidate_top = 30 if 0 < top < 30 else top
+    v1_kwargs = {"author_regex": author_regex, "top": candidate_top,
                  "min_author_count": min_author_count,
                  "min_corpus_count": min_corpus_count, "pos_filter": pos_filter,
                  "sort_by": sort_by, "exclude_stopwords": exclude_stopwords}
@@ -291,6 +294,8 @@ def affinity_by_author(author_regex: str, top: int = 50,
         # False below: we may NOT claim a complete name filter then.
         rows, cap_dropped, cap_verified = filter_by_cap_ratio(
             rows, _author_token_files(author_regex))
+        if candidate_top > top:
+            rows = rows[:top]
         if (lit_dropped or surname_dropped or artifact_dropped
                 or toponym_dropped or propn_dom_dropped
                 or gazetteer_dropped or cap_dropped):

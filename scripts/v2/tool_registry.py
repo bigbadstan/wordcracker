@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Iterator, Literal
 
 from scripts.v2.corpus_version import current_source_info
+from scripts.v2.budget import tool_deadline
 from scripts.v2.filters import FilterSpec
 from scripts.v2._types import ToolError, ToolResult, now_ms_since
 
@@ -233,6 +234,13 @@ def build_tools_spec(category_filter: list[str] | None = None) -> list[dict]:
     return out
 
 
+def _tool_ceiling(name: str, seconds: int, budget) -> int:
+    # Only a declared single-scan plan may exceed the default tool limit.
+    if seconds == DEFAULT_TOOL_TIMEOUT_S and getattr(budget, "scan_tool", None) == name:
+        return 90
+    return seconds
+
+
 def dispatch(name: str, args: dict | None = None, *, budget=None) -> ToolResult:
     """Invoke a registered tool by name with `args`. Always returns a ToolResult.
 
@@ -272,16 +280,12 @@ def dispatch(name: str, args: dict | None = None, *, budget=None) -> ToolResult:
         except Exception as e:
             log.warning("cache_get failed for %s: %s", name, e)
 
-    # Only the matching, single full-corpus scan may use the remaining
-    # 90s envelope. Never replace a tighter explicit tool timeout.
-    ceiling = spec.timeout_s
-    if ceiling == DEFAULT_TOOL_TIMEOUT_S and getattr(budget, "scan_tool", None) == name:
-        ceiling = 90
+    ceiling = _tool_ceiling(name, spec.timeout_s, budget)
     eff_timeout = effective_timeout_s(ceiling, budget)
     t0 = time.perf_counter()
     try:
         # Phase 5 chokepoint: effective timeout = min(spec, budget.remaining).
-        with _signal_timeout(eff_timeout):
+        with tool_deadline(budget, ceiling), _signal_timeout(eff_timeout):
             result = spec.fn(**args)
     except TimeoutError as e:
         log.warning("tool %s timed out after %ds (spec=%ds, budget=%s)",
@@ -350,10 +354,11 @@ def _dispatch_legacy(name: str, args: dict, *, budget=None) -> ToolResult:
         )
 
     fn = legacy[name]
-    eff_timeout = effective_timeout_s(DEFAULT_TOOL_TIMEOUT_S, budget)
+    ceiling = _tool_ceiling(name, DEFAULT_TOOL_TIMEOUT_S, budget)
+    eff_timeout = effective_timeout_s(ceiling, budget)
     t0 = time.perf_counter()
     try:
-        with _signal_timeout(eff_timeout):
+        with tool_deadline(budget, ceiling), _signal_timeout(eff_timeout):
             raw = fn(**args)
     except TimeoutError as e:
         log.warning("legacy tool %s timed out after %ds (budget=%s)",

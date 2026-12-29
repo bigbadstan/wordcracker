@@ -24,6 +24,7 @@ from pathlib import Path
 import anyio
 import requests as _requests
 from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -93,6 +94,13 @@ async def _lifespan(_app: FastAPI):
 
 app = FastAPI(title="wordcracker-api", version=ANALYTICS_VERSION,
               lifespan=_lifespan)
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_input(_request, _error):
+    # Default error responses echo rejected input, including lone surrogate
+    # codepoints that cannot even be encoded into a UTF-8 JSON response.
+    return JSONResponse(status_code=422, content={"detail": "Проверьте формат и размер запроса."})
 
 app.add_middleware(
     CORSMiddleware,

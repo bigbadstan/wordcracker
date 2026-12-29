@@ -137,10 +137,36 @@ def _generic_extract(tool: str, data: Any) -> list[dict]:
     return []
 
 
-# Registry for tools whose payload needs bespoke shaping. Keep empty until
-# a real payload defeats the generic extractor — every entry must come with
-# a test pinning the real tool output shape (CLAUDE.md R3/R4 spirit).
-TABLE_EXTRACTORS: dict[str, Callable[[str, Any], list[dict]]] = {}
+def _timeline_extract(tool: str, data: Any) -> list[dict]:
+    """Long form for SSE and worksheets. A gap is never a measured zero."""
+    if not isinstance(data, dict) or not _is_record_list(data.get("timelines")):
+        return []
+    records = []
+    coverage = {"scope_" + key: data.get(key) for key in (
+        "books_matched", "books_used", "books_missing", "books_reported",
+        "books_with_pub_year", "books_with_proxy",
+    )}
+    gaps = data.get("missing_periods") or []
+    for order, series in enumerate(data["timelines"], start=1):
+        periods = [(r, "observed") for r in series.get("timeline", [])]
+        periods.extend((r, "insufficient_data") for r in gaps)
+        for row, status in sorted(periods, key=lambda pair: pair[0]["bucket_start"]):
+            start, end = row["bucket_start"], row["bucket_end"]
+            records.append({
+                "word": series["word"], "word_order": order, "period": f"{start}–{end}",
+                "bucket_start": start, "bucket_end": end, "status": status,
+                "books": row["books"], "total_tokens": row.get("total_tokens"),
+                "occurrences": row.get("occurrences"), "per_million": row.get("per_million"),
+                "basis": data.get("basis"), "min_books_per_bucket": data.get("min_books_per_bucket"),
+                **coverage,
+            })
+    table = _table_from_records(tool, records)
+    return [table] if table else []
+
+
+TABLE_EXTRACTORS: dict[str, Callable[[str, Any], list[dict]]] = {
+    "word_freq_timelines": _timeline_extract,
+}
 
 
 def extract_tables(tool: str, data: Any) -> list[dict]:

@@ -209,8 +209,7 @@ _MULTI_WORD_TIMELINE_RE = None
 def _detect_multi_word_timeline(raw: str, primary: str | None) -> list[str]:
     """Sprint 18 — Round 8 C5: «timeline telephone+automobile+aeroplane»
     or «timeline telephone, automobile, aeroplane» — capture all bare
-    lowercase Latin tokens chained by «+» or «,». Cap at 5 to bound
-    wall-clock. Returns deduped list ordered by appearance, with the
+    lowercase Latin tokens chained by «+» or «,». Keep one extra word to detect overflow. Returns deduped list ordered by appearance, with the
     primary entity word first if present."""
     import re
     global _MULTI_WORD_TIMELINE_RE
@@ -244,7 +243,7 @@ def _detect_multi_word_timeline(raw: str, primary: str | None) -> list[str]:
             continue
         out.append(t)
         seen.add(t)
-        if len(out) >= 5:
+        if len(out) > 50:
             break
     return out
 
@@ -318,24 +317,19 @@ def _plan_word_timeline(e: Entities) -> QueryPlan:
                     f"direction={'rise' if rise_direction else 'drop'} "
                     f"(year_to inferred as cutoff)",
         )
-    # Sprint 18 — multi-word timeline (Round 8 C5). Emit N parallel
-    # word_freq_timeline calls; renderer plots them side by side.
+    # A single scan shares the same dates and denominators across targets.
     raw = (e.raw_misc or {}).get("raw_text") or ""
     bucket_years = 10 if "десятилети" in raw_lc or "decade" in raw_lc else 25
     multi_words = _detect_multi_word_timeline(raw, e.word)
+    if len(multi_words) > 50:
+        return QueryPlan("word_timeline", e, [], needs_clarify=True, authoritative_clarify=True,
+                         clarify_question="Выберите до 50 слов. / Please select up to 50 words.")
     if len(multi_words) > 1:
-        steps = [PlanStep(
-            tool="word_freq_timeline",
-            args={"word": w, "bucket_years": bucket_years},
-            optional=(i > 0),  # primary required, secondaries best-effort
-        ) for i, w in enumerate(multi_words[:5])]
-        return QueryPlan(
-            intent="word_timeline", entities=e,
-            steps=steps,
-            expected_cost="medium",
-            explain=(f"word_freq_timeline × {len(multi_words[:5])} "
-                     f"({', '.join(multi_words[:5])})"),
-        )
+        args = {"words": multi_words, "bucket_years": bucket_years}
+        if e.year_from is not None or e.year_to is not None:
+            args.update(year_from=e.year_from, year_to=e.year_to)
+        return QueryPlan("word_timeline", e, [PlanStep("word_freq_timelines", args)],
+                         explain=f"Shared timeline scan for {len(multi_words)} words")
     if e.word:
         notes = []
         if e.year_from or e.year_to:

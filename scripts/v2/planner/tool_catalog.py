@@ -347,13 +347,15 @@ emoji) inside argument names — `target_lang` is one valid token, `target身` \
 or `target_язык` will fail validation. String VALUES (the user-facing \
 clarify text) can use any language; only KEYS and SCHEMA NAMES are \
 ASCII-strict.
-10. **Cap parallel fan-out at 10 steps.** Even if the user asks for «все \
-слова» / «all words» / «top 100», emit AT MOST 10 enrich_word / \
-find_words_by_etymology / word_freq_timeline steps in a single plan. \
-Chat timeout is 90 s; per-step LLM/Wiktionary calls add up. If the user \
-genuinely wants more, return 10 + a clarify offering «next 10» in the \
-plan's rationale OR fewer steps + the rationale «capped at 10 of N for \
-chat timeout; user can ask for next batch».
+10. **Cap parallel fan-out at 10 steps.** Use at most 10 enrich_word or \
+find_words_by_etymology steps. Tell the user which words remain.
+For historical frequencies of 2–50 words use ONE word_freq_timelines \
+call with the full ordered words list and shared bucket_years and basis. \
+Reserve word_freq_timeline for a single word. For longer lists ask the \
+user to narrow the selection. Historical counts cannot establish current \
+usage. For present-day usage («современное употребление») use \
+word_usage_reference only as a heuristic when available. \
+Never report it as measured contemporary frequency.
 11. **Total plan steps cap at 12.** Validator rejects plans with >12 steps.
 12. **Language-aware retrieval — use `lang` param when user mentions a \
 language.** Stan Round 12 Q5: «имени Анна примеры в **английской** \

@@ -24,6 +24,21 @@ function isTable(value: unknown): value is Table {
     && Array.isArray(table.rows) && table.rows.every(Array.isArray);
 }
 
+// An empty answer_md in data-only mode still represents a visible answer.
+// Keep the actual table contents for follow-ups. The word-list parser
+// reads the first column, so prefer the column marked as a word.
+function tableHistory(tables: Table[]): string {
+  const cell = (value: unknown) => String(value ?? "").replaceAll("|", "\\|").replace(/[\r\n]+/g, " ");
+  return tables.map(table => {
+    const word = table.columns.findIndex(c => table.col_meta?.[c]?.kind === "word");
+    const order = table.columns.map((_, i) => i);
+    if (word > 0) order.unshift(...order.splice(word, 1));
+    const row = (values: unknown[]) => "| " + order.map(i => cell(values[i])).join(" | ") + " |";
+    const header = table.columns.map((c, i) => i === word ? "Слово" : c);
+    return [row(header), row(order.map(() => "---")), ...table.rows.map(row)].join("\n");
+  }).join("\n\n");
+}
+
 interface ChatState {
   question: string;
   dataOnly: boolean;
@@ -36,6 +51,7 @@ interface ChatState {
   toolTrace: ToolTraceItem[];
   error: string | null;
   stopReason: StopReason | null;
+  partial: boolean;
   setQuestion: (q: string) => void;
   setDataOnly: (v: boolean) => void;
   send: (q?: string) => Promise<void>;
@@ -53,7 +69,7 @@ export const useChat = create<ChatState>((set, get) => ({
   clearHistory: () => {
     get().abort();
     set({ history: [], question: "", status: "idle", answer: "", tables: [], trace: [],
-          toolTrace: [], error: null, stopReason: null });
+          toolTrace: [], error: null, stopReason: null, partial: false });
   },
   answer: "",
   tables: [],
@@ -61,6 +77,7 @@ export const useChat = create<ChatState>((set, get) => ({
   toolTrace: [],
   error: null,
   stopReason: null,
+  partial: false,
 
   setQuestion: (q) => set({ question: q }),
   setDataOnly: (v) => set({ dataOnly: v }),
@@ -85,6 +102,8 @@ export const useChat = create<ChatState>((set, get) => ({
     const { history, dataOnly } = get();
     const timer = setTimeout(() => request.abort(), 180_000);
     let sawError = false;
+    let overBudget = false;
+    let missed = false;
     set({
       question,
       status: "streaming",
@@ -94,6 +113,7 @@ export const useChat = create<ChatState>((set, get) => ({
       toolTrace: [],
       error: null,
       stopReason: null,
+      partial: false,
     });
     try {
       await streamSse(
@@ -110,16 +130,20 @@ export const useChat = create<ChatState>((set, get) => ({
               set((s) => ({
                 toolTrace: [
                   ...s.toolTrace,
-                  { name: String(data.name), args: (data.args as Record<string, unknown>) ?? {}, elapsed: null, ok: null },
+                  { name: String(data.name), args: (data.args as Record<string, unknown>) ?? {}, elapsed: null, ok: null,
+                    step_idx: typeof data.step_idx === "number" ? data.step_idx : undefined,
+                    total: typeof data.total === "number" ? data.total : undefined },
                 ],
               }));
               break;
             case "tool_result":
+              missed ||= data.ok !== true;
+              sawError ||= data.ok !== true && data.optional === false;
               set((s) => {
                 const tt = [...s.toolTrace];
                 for (let i = tt.length - 1; i >= 0; i--) {
                   if (tt[i].name === data.name && tt[i].elapsed === null) {
-                    tt[i] = { ...tt[i], elapsed: Number(data.elapsed ?? 0), ok: Boolean(data.ok) };
+                    tt[i] = { ...tt[i], elapsed: Number(data.elapsed ?? 0), ok: data.ok === true };
                     break;
                   }
                 }
@@ -131,6 +155,7 @@ export const useChat = create<ChatState>((set, get) => ({
               set((s) => ({ tables: [...s.tables, data] }));
               break;
             case "trace":
+              overBudget ||= data.kind === "budget_exceeded";
               set((s) => ({ trace: [...s.trace, data as unknown as TraceEntry] }));
               break;
             case "error":
@@ -145,19 +170,23 @@ export const useChat = create<ChatState>((set, get) => ({
                   || typeof env.answer_md !== "string" || env.data_only !== dataOnly
                   || !Array.isArray(env.tables) || !env.tables.every(isTable)
                   || !Array.isArray(env.tool_trace) || env.tool_trace.some(t => typeof t?.name !== "string" || !t.args)
-                  || (env.stop_reason === "complete" && (sawError || (!dataOnly && !env.answer_md.trim())))) {
+                  || (env.stop_reason === "complete" && (sawError || overBudget ||
+                      env.tool_trace.some(t => t.ok === null) || (!dataOnly && !env.answer_md.trim())))) {
                 throw new Error("Invalid final answer");
               }
               const complete = env.stop_reason === "complete";
+              const context = env.answer_md.trim() ? env.answer_md : dataOnly ? tableHistory(env.tables) : "";
               set({
                 status: complete ? "done" : "error",
-                error: env.stop_reason === "tool_error" ? "Не удалось завершить запрос." : null,
+                partial: !complete || env.partial === true || missed || env.tool_trace.some(t => t.ok === false),
+                error: complete ? null : env.stop_reason === "max_iterations"
+                  ? "Ответ неполный. Достигнут лимит времени или шагов."
+                  : "Ответ неполный. Не удалось завершить запрос.",
                 answer: env.answer_md,
                 tables: env.tables,
                 toolTrace: env.tool_trace,
                 stopReason: env.stop_reason,
-                history: complete && env.answer_md.trim()
-                  ? appendPair(history, question, env.answer_md) : history,
+                history: complete && context ? appendPair(history, question, context) : history,
               });
               break;
             }

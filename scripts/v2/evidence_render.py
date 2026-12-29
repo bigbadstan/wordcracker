@@ -315,7 +315,11 @@ def _reading(plan: QueryPlan, books: dict[str, list[str]], results: list[ToolRes
         notes.append("Среди оценённых книг нет точного совпадения с заданным уровнем." if ru else
                      "No rated book matched your level exactly.")
     rows = []
-    for pg in ordered + [pg for pg in books if pg not in scores]:
+    display = ordered + [pg for pg in books if pg not in scores]
+    if e.top_n:
+        # Score the full pool, then limit the visible list, with exact matches first.
+        display = list(dict.fromkeys(picks + candidates + eligible + display))[:e.top_n]
+    for pg in display:
         if pg not in scores:
             rows.append([*books[pg], "—", "—", "Нет оценки" if ru else "Unrated"])
             continue
@@ -600,6 +604,29 @@ def _edition_examples(plan: QueryPlan, result: ToolResult, ru: bool) -> str:
     return "\n\n".join([header, *["> " + _label(m["snippet"]) for m in matches]])
 
 
+def _most_frequent(plan: QueryPlan, result: ToolResult, ru: bool) -> str | None:
+    step, = plan.steps
+    a, d = step.args, result.data
+    if (not result.ok or result.tool != step.tool or a.get("n") != 1 or a.get("top") != 1
+            or a.get("pos_filter") or any(result.query.get(k) != v for k, v in a.items())
+            or d["pg_id"] != a["pg_id"] or d["n"] != 1 or d.get("pos_filter")
+            or not d.get("unfiltered_top_one")):
+        return None
+    title = _label(d.get("title") or d["pg_id"])
+    lead = (f"Самое частое слово в книге «{title}»" if ru else f"Most frequent word in “{title}”")
+    rows = [(lead, d["unfiltered_top_one"])]
+    if d.get("top"):
+        rows.append(("Без стоп-слов" if ru else "Excluding stop words", d["top"][0]))
+    parts = [f"### {title} · {_label(d['pg_id'])}"]
+    for label, row in rows:
+        count = row["count"]
+        if type(count) is not int or not 0 < count <= d["book_tokens"]:
+            raise ValueError("Unverified book count")
+        units = "вхождений" if ru else "occurrences"
+        parts.append(f"{label} — **{_label(row['ngram'])}**, {units} — {_number(count)}.")
+    return "\n\n".join(parts)
+
+
 def render_evidence(plan: QueryPlan, results: list[ToolResult], *,
                     question: str = "") -> str | None:
     """Return None for unsupported plans and contracts, retaining the normal renderer."""
@@ -607,7 +634,26 @@ def render_evidence(plan: QueryPlan, results: list[ToolResult], *,
     if not results or not text or any(r.source_info and r.source_info.has_user_uploads for r in results):
         return None
     ru = any("а" <= c <= "я" or c == "ё" for c in text.lower())
+    if len(plan.steps) == 1 and plan.steps[0].tool in {"word_usage_reference", "word_freq_timelines"}:
+        step = plan.steps[0]
+        try:
+            result, = results
+            if not result.ok or result.tool != step.tool or any(
+                    result.query.get(k) != v for k, v in step.args.items()):
+                raise ValueError("Unverified list result")
+            if step.tool == "word_usage_reference":
+                from scripts.v2.tools.words.usage import render_usage
+                return render_usage(result.data, step.args["words"], ru)
+            from scripts.v2.timeline_render import render_timelines
+            if any(result.data.get(k) != v for k, v in result.query.items()):
+                raise ValueError("Inconsistent timeline scope")
+            return render_timelines(result.data, "ru" if ru else "en")
+        except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+            return ("Не удалось проверить частоты для всего списка. Данных для вывода недостаточно."
+                    if ru else "Unable to verify frequencies for the full list. Insufficient evidence.")
     try:
+        if (len(plan.steps) == len(results) == 1 and plan.steps[0].tool == "top_ngrams_by_book"):
+            return _most_frequent(plan, results[0], ru)
         if plan.intent in {"word_timeline", "period_vocab"} and len(plan.steps) == len(results) == 1:
             return _temporal(plan, results[0], ru)
         if (plan.intent == "word_contexts" and plan.entities.book_id

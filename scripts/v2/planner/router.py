@@ -16,20 +16,18 @@ Both produce a `RouterResult`. v4 plans support a DAG (not just a linear
 chain) via `$sN.field` references in args + explicit `needs` lists. The
 DAG is topologically ordered and resolved before each step dispatches.
 
-Full v3/v4 plan-shape unification is deferred to T4 (plan.py decomposition):
-the per-shape executors live as private helpers below — same v3 / v4
-logic, no behaviour change. See D-P1-8 in docs/v2/decisions.md.
+Both interfaces consume a single lazy sequence of step events and one final result.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Iterator, Literal, Union
 
 from scripts.v2.planner.plan import PlanStep, QueryPlan
 from scripts.v2.planner import plan_spec as _spec_mod
 from scripts.v2.planner.invariants import apply_invariants
 from scripts.v2.planner.plan_spec import PlanSpec
-from scripts.v2.tool_registry import dispatch
+from scripts.v2 import tool_registry
 from scripts.v2._types import ToolError, ToolResult, ToolWarning
 
 
@@ -207,231 +205,35 @@ def _skip_for_empty_injection(plan: QueryPlan, step: PlanStep,
     return placeholder, reason
 
 
-def execute(plan_or_spec: PlanOrSpec, *, budget=None) -> RouterResult:
-    """Run a plan to completion. Always returns a RouterResult.
+def coalesce_timelines(spec: PlanSpec) -> PlanSpec:
+    """Combine independent, compatible historical lookups without editing a cached plan.
 
-    T1 / D-P1-8 (2026-05-23) — polymorphic dispatch over QueryPlan vs
-    PlanSpec; v3 and v4 share this entry point. Internal split lives
-    in `_execute_query_plan` / `_execute_spec`.
-
-    v5 Phase 5 — `budget` is an optional `RequestBudget`. After each
-    step, router checks `budget.exceeded()` and aborts the remaining
-    steps if true, returning what's already done plus a
-    `budget_exceeded` StepEvent. Closes B-R14-10/Q114 (310s runaway)
-    structurally — no plan can exceed the request envelope."""
-    if isinstance(plan_or_spec, PlanSpec):
-        return _execute_spec(plan_or_spec, budget=budget)
-    return _execute_query_plan(plan_or_spec, budget=budget)
-
-
-def _execute_query_plan(plan: QueryPlan, *, budget=None) -> RouterResult:
-    """v3 linear executor — `plan: QueryPlan` from `plan.py`.
-
-    Implementation moved here from the old `execute()` entry point under
-    D-P1-8. Same logic, just renamed.
+    Only auto has identical dating semantics in both tools. The legacy
+    pub_year can fall back to mixed dates and birth_plus_30 is treated
+    as auto. Explicit links, extra filters and mixed plans stay intact.
     """
-    if plan.needs_clarify:
-        return RouterResult(kind="clarify", plan=plan,
-                            message=plan.clarify_question or "")
-    if plan.out_of_scope_reason:
-        return RouterResult(kind="out_of_scope", plan=plan,
-                            message=plan.out_of_scope_reason)
-    # Phase 4 — apply plan-level invariants (fan-out per multi-author,
-    # timeout hook, clarify-guard hook) BEFORE executing. Builders now
-    # emit a single primary step plus a `fan_out` marker; the invariant
-    # expands the marker into N+1 steps per `multi_author_regex`. No
-    # builder reimplements the fan-out loop anymore (R6).
-    plan = apply_invariants(plan, budget=budget)
-    if not plan.steps:
-        return RouterResult(kind="no_steps", plan=plan,
-                            message=plan.explain or "no tools to call")
-
-    results: list[ToolResult] = []
-    events: list[StepEvent] = []
-    usage = None
-    if budget is not None:
-        try:
-            from scripts.v2.budget import BudgetUsage
-            usage = BudgetUsage()
-        except Exception:
-            usage = None
-
-    for idx, step in enumerate(plan.steps):
-        # Budget check BEFORE dispatching a new step — if we're already
-        # over, surface immediately rather than running another heavy tool.
-        if usage is not None and usage.exceeded(budget):
-            events.append(StepEvent(
-                kind="budget_exceeded",
-                step_idx=idx,
-                tool=step.tool,
-                reason=f"wall_clock {usage.wall_clock_used_s:.1f}s "
-                       f"exceeded budget {budget.wall_clock_s:.1f}s "
-                       f"at step {idx}/{len(plan.steps)}",
-            ))
-            return RouterResult(kind="results", plan=plan,
-                                results=results, events=events,
-                                budget_exceeded=True)
-        args = _inject(step.args, results, step.depends_on, step.inject_result_as)
-        if args is None:
-            # B121 — rank-indexed injection has no source row: skip the
-            # step (no dispatch), keep results index-aligned, surface
-            # the shortfall to the renderer via plan.render_notes.
-            placeholder, reason = _skip_for_empty_injection(
-                plan, step, results)
-            results.append(placeholder)
-            events.append(StepEvent(kind="step_skip", step_idx=idx,
-                                    tool=step.tool, reason=reason))
-            continue
-        events.append(StepEvent(kind="step_start", step_idx=idx,
-                                tool=step.tool, args=args))
-        # Phase 5 chokepoint: budget идёт ВНУТРЬ dispatch, где effective
-        # timeout = min(spec.timeout_s, budget.remaining_s). Гарантирует,
-        # что ни один тул не переживёт request envelope. T5 (2026-05-23) —
-        # legacy_dispatch удалён, `dispatch` сам идёт по v1-пути при промахе
-        # в v2 REGISTRY, без отдельной точки вызова.
-        result = dispatch(step.tool, args, budget=budget)
-        results.append(result)
-        if usage is not None:
-            usage.tool_calls_used += 1
-        events.append(StepEvent(kind="step_done", step_idx=idx,
-                                tool=step.tool, result=result, optional=step.optional))
-        if not result.ok and not step.optional:
-            # Hard fail: stop here. Renderer will surface the error.
-            return RouterResult(kind="results", plan=plan,
-                                results=results, events=events)
-
-    return RouterResult(kind="results", plan=plan,
-                        results=results, events=events)
-
-
-def _execute_spec(spec: PlanSpec, *, budget=None) -> RouterResult:
-    """v4 DAG executor — `spec: PlanSpec` from `plan_spec.py`.
-
-    Steps run in topological order. Before dispatch each step's args
-    are resolved against the result map (`step_id → ToolResult.data`).
-    Failures abort like the v3 path unless `optional=True`.
-
-    v5 Phase 5 — `budget` is an optional `RequestBudget`. After each
-    step, router checks `budget.exceeded()` and aborts the remaining
-    steps if true, returning a partial RouterResult with
-    `budget_exceeded=True`. Closes B-R14-10/Q114 (310s runaway)
-    structurally — no plan can exceed the request envelope.
-
-    Returns a RouterResult with `results` aligned to the topological
-    order. The `plan` field is set to a stub QueryPlan with the same
-    intent_hint / clarify so existing callers that read `result.plan`
-    still get something usable.
-
-    T1 / D-P1-8 (2026-05-23) — renamed from `execute_spec` to make the
-    polymorphic `execute()` the single public entry point.
-    """
-    # Clarify-only plan → emit clarify directly.
-    if spec.clarify and not spec.steps:
-        return RouterResult(
-            kind="clarify",
-            plan=_spec_stub_query_plan(spec),
-            message=spec.clarify,
-        )
-    if not spec.steps:
-        return RouterResult(
-            kind="no_steps",
-            plan=_spec_stub_query_plan(spec),
-            message=spec.rationale or "no steps in PlanSpec",
-        )
-
-    try:
-        ordered = _spec_mod.topological_order(spec)
-    except ValueError as e:
-        return RouterResult(
-            kind="clarify",
-            plan=_spec_stub_query_plan(spec),
-            message=f"invalid plan: {e}",
-        )
-
-    # results_by_id used both for $-ref resolution AND for the final
-    # `results` list — but the final list mirrors topological order so
-    # the renderer can iterate sequentially.
-    results_by_id: dict[str, Any] = {}
-    results_ordered: list[ToolResult] = []
-    events: list[StepEvent] = []
-    usage = None
-    if budget is not None:
-        try:
-            from scripts.v2.budget import BudgetUsage
-            usage = BudgetUsage()
-        except Exception:
-            usage = None
-    # Sprint 20 — Stan 2026-05-19 prod: multi-word timeline fan-out
-    # (3 parallel word_freq_timeline calls, no deps) aborted on the
-    # first failure, killing 2 successful candidates. Pre-compute which
-    # step ids have *dependents* — if a step's data isn't needed by
-    # anyone else, a failure there shouldn't abort the rest. Treat such
-    # leaf failures as «soft» — keep going, collect partial results,
-    # renderer reports what worked + what didn't.
-    dependents: dict[str, set[str]] = {s.id: set() for s in ordered}
-    by_id = {s.id: s for s in ordered}
-    for s in ordered:
-        deps: set[str] = set(s.needs)
-        _spec_mod._walk_refs(s.args, lambda step_id, _p: deps.add(step_id))
-        for d in deps:
-            if d in dependents:
-                dependents[d].add(s.id)
-
-    for idx, step in enumerate(ordered):
-        # Budget check BEFORE dispatching a new step — if we're already
-        # over, surface immediately rather than running another heavy tool.
-        if usage is not None and usage.exceeded(budget):
-            events.append(StepEvent(
-                kind="budget_exceeded",
-                step_idx=idx,
-                tool=step.tool,
-                reason=f"wall_clock {usage.wall_clock_used_s:.1f}s "
-                       f"exceeded budget {budget.wall_clock_s:.1f}s "
-                       f"at step {idx}/{len(ordered)}",
-            ))
-            return RouterResult(
-                kind="results",
-                plan=_spec_stub_query_plan(spec),
-                results=results_ordered, events=events,
-                budget_exceeded=True,
-            )
-        # Resolve any $sN.field refs in args against prior results.
-        resolved_args = _spec_mod.resolve_refs(step.args, results_by_id)
-        if not isinstance(resolved_args, dict):
-            resolved_args = {}
-        events.append(StepEvent(kind="step_start", step_idx=idx,
-                                 tool=step.tool, args=resolved_args))
-        # Phase 5 chokepoint: см. execute() выше.
-        result = dispatch(step.tool, resolved_args, budget=budget)
-        if usage is not None:
-            usage.tool_calls_used += 1
-        results_ordered.append(result)
-        # Make the result's data visible to later $-refs. We attach the
-        # whole `data` dict (most common case) under the step id; nested
-        # paths like `$s1.first_id` work via walk_path.
-        results_by_id[step.id] = (
-            result.data if (result and result.data is not None) else None
-        )
-        events.append(StepEvent(kind="step_done", step_idx=idx,
-                                 tool=step.tool, result=result, optional=step.optional))
-        if not result.ok and not step.optional:
-            # Hard-abort ONLY when failure would cascade: there are
-            # downstream steps that need this step's output. Otherwise
-            # this is a leaf in the DAG — keep going so siblings get a
-            # chance. Renderer will see partial results + tool errors.
-            if dependents.get(step.id):
-                return RouterResult(
-                    kind="results",
-                    plan=_spec_stub_query_plan(spec),
-                    results=results_ordered, events=events,
-                )
-            # leaf failure → continue
-
-    return RouterResult(
-        kind="results",
-        plan=_spec_stub_query_plan(spec),
-        results=results_ordered, events=events,
-    )
+    steps = spec.steps
+    if (not 2 <= len(steps) <= 50 or spec.clarify or "$" in (spec.render_hint or "")
+            or len({s.id for s in steps}) != len(steps)):
+        return spec
+    words = []
+    width = None
+    for step in steps:
+        args = step.args
+        if (step.tool != "word_freq_timeline" or step.needs or step.optional != steps[0].optional
+                or not isinstance(args, dict) or set(args) - {"word", "bucket_years", "basis"}
+                or args.get("basis", "auto") != "auto"):
+            return spec
+        word, interval = args.get("word"), args.get("bucket_years", 25)
+        if (not isinstance(word, str) or "$" in word or len(word) > 100 or word.split() != [word]
+                or type(interval) is not int or not 1 <= interval <= 100
+                or (width is not None and interval != width)):
+            return spec
+        width = interval
+        words.append(word)
+    batch = replace(steps[0], tool="word_freq_timelines", rationale="",
+                    args={"words": words, "bucket_years": width, "basis": "auto"})
+    return replace(spec, steps=[batch])
 
 
 def _spec_stub_query_plan(spec: PlanSpec) -> QueryPlan:
@@ -461,132 +263,154 @@ def _spec_stub_query_plan(spec: PlanSpec) -> QueryPlan:
     return qp
 
 
-def execute_stream(plan_or_spec: PlanOrSpec, *, budget=None) -> Iterator[dict]:
-    """Generator variant for SSE wiring in chat_server.
-
-    T1 / D-P1-8 (2026-05-23) — polymorphic over QueryPlan vs PlanSpec
-    like `execute()`. Internal split lives in
-    `_execute_query_plan_stream` / `_execute_spec_stream`.
-    """
-    if isinstance(plan_or_spec, PlanSpec):
-        yield from _execute_spec_stream(plan_or_spec, budget=budget)
-        return
-    yield from _execute_query_plan_stream(plan_or_spec, budget=budget)
+def dispatch(name, args, *, budget=None):
+    return tool_registry.dispatch(name, args, budget=budget)
 
 
-def _execute_query_plan_stream(plan: QueryPlan, *, budget=None) -> Iterator[dict]:
-    """v3 streaming executor — `plan: QueryPlan`. SSE event shape:
-    `intent` / `plan` / `tool_call` / `tool_result` / `done`.
-
-    Phase 5: `budget` proxied into `dispatch` like `execute()` so the
-    SSE path is timeout-bounded symmetrically with the blocking path.
-    """
-    yield {"event": "intent", "label": plan.intent,
-           "explain": plan.explain,
-           "needs_clarify": plan.needs_clarify}
+def iter_execution(plan_or_spec: PlanOrSpec, *, budget=None, cancel_event=None) -> Iterator[StepEvent | RouterResult]:
+    '''Yield each event in real time and finally the result, without a worker or replay.'''
+    spec = coalesce_timelines(plan_or_spec) if isinstance(plan_or_spec, PlanSpec) else None
+    plan = _spec_stub_query_plan(spec) if spec else plan_or_spec
     if plan.needs_clarify:
-        yield {"event": "clarify", "question": plan.clarify_question or ""}
-        yield {"event": "done", "kind": "clarify"}
+        yield RouterResult("clarify", plan, message=plan.clarify_question or "")
         return
     if plan.out_of_scope_reason:
-        yield {"event": "out_of_scope", "reason": plan.out_of_scope_reason}
-        yield {"event": "done", "kind": "out_of_scope"}
+        yield RouterResult("out_of_scope", plan, message=plan.out_of_scope_reason)
         return
-    # Phase 4 — invariant application matches `execute()` so SSE
-    # consumers see the same fanned-out step list.
-    plan = apply_invariants(plan, budget=budget)
-    yield {"event": "plan", "steps": [{"tool": s.tool, "args": s.args}
-                                      for s in plan.steps]}
 
-    results: list[ToolResult] = []
-    for idx, step in enumerate(plan.steps):
-        args = _inject(step.args, results, step.depends_on, step.inject_result_as)
-        if args is None:
-            # B121 — same skip semantics as the blocking executor.
-            # Unknown event kinds are ignored by both SSE clients
-            # (chat_server JS switch default / api_loop trace catch-all).
-            placeholder, reason = _skip_for_empty_injection(
-                plan, step, results)
-            results.append(placeholder)
-            yield {"event": "tool_skip", "name": step.tool,
-                   "reason": reason, "step_idx": idx}
-            continue
-        yield {"event": "tool_call", "name": step.tool, "args": args, "step_idx": idx}
-        tr = dispatch(step.tool, args, budget=budget)
-        results.append(tr)
-        yield {"event": "tool_result", "name": step.tool,
-               "ok": tr.ok, "ms": tr.runtime_ms,
-               "summary": tr.to_llm_string(max_chars=240),
-               "step_idx": idx}
-        if not tr.ok and not step.optional:
-            yield {"event": "done", "kind": "results_partial"}
+    required_by = set()
+    if spec:
+        try:
+            ordered = _spec_mod.topological_order(spec)
+        except ValueError as exc:
+            yield RouterResult("clarify", plan, message=f"invalid plan: {exc}")
             return
-
-    yield {"event": "done", "kind": "results"}
-
-
-def _execute_spec_stream(spec: PlanSpec, *, budget=None) -> Iterator[dict]:
-    """v4 streaming DAG executor — `spec: PlanSpec`. Emits the same event
-    shape as `_execute_query_plan_stream` so chat_server's SSE handler
-    can pipe v4 plans without forking the protocol.
-
-    Phase 5: `budget` proxied into `dispatch` for timeout enforcement.
-
-    T1 / D-P1-8 (2026-05-23) — renamed from `execute_spec_stream`.
-    """
-    yield {"event": "intent", "label": spec.intent_hint or "v4_llm_plan",
-           "explain": spec.rationale,
-           "needs_clarify": bool(spec.clarify and not spec.steps),
-           "via": "v4_llm_planner"}
-    if spec.clarify and not spec.steps:
-        yield {"event": "clarify", "question": spec.clarify}
-        yield {"event": "done", "kind": "clarify"}
-        return
-    if not spec.steps:
-        yield {"event": "done", "kind": "no_steps"}
+        for step in ordered:
+            required_by.update(step.needs)
+            _spec_mod._walk_refs(step.args, lambda key, path: required_by.add(key))
+        plan.steps = [PlanStep(tool=s.tool, args=s.args, optional=s.optional) for s in ordered]
+    else:
+        plan = apply_invariants(plan, budget=budget)
+        ordered = plan.steps
+    if not ordered:
+        yield RouterResult("no_steps", plan, message=plan.explain or "no tools to call")
         return
 
-    try:
-        ordered = _spec_mod.topological_order(spec)
-    except ValueError as e:
-        yield {"event": "clarify", "question": f"invalid plan: {e}"}
-        yield {"event": "done", "kind": "clarify"}
-        return
+    rr = RouterResult("results", plan)
+    values = {}
+    count = 0
+    if budget is not None and cancel_event is not None:
+        budget.cancel_event = cancel_event
 
-    yield {"event": "plan", "steps": [
-        {"id": s.id, "tool": s.tool, "args": s.args, "needs": s.needs}
-        for s in ordered
-    ]}
+    def emit(kind, **kw):
+        event = StepEvent(kind, idx, step.tool, optional=step.optional, **kw)
+        rr.events.append(event)
+        return event
 
-    # Sprint 20 — same soft-leaf failure semantics as execute_spec.
-    dependents: dict[str, set[str]] = {s.id: set() for s in ordered}
-    for s in ordered:
-        deps: set[str] = set(s.needs)
-        _spec_mod._walk_refs(s.args, lambda step_id, _p: deps.add(step_id))
-        for d in deps:
-            if d in dependents:
-                dependents[d].add(s.id)
+    def expired():
+        return budget is not None and budget.remaining_s() <= 0
 
-    results_by_id: dict[str, Any] = {}
+    def stopped():
+        return cancel_event is not None and cancel_event.is_set()
+
+    def exhausted():
+        rr.budget_exceeded = True
+        return emit("budget_exceeded", reason=f"request budget exhausted (wall_clock or tool limit) at step {idx}")
+
     for idx, step in enumerate(ordered):
-        resolved_args = _spec_mod.resolve_refs(step.args, results_by_id)
-        if not isinstance(resolved_args, dict):
-            resolved_args = {}
-        yield {"event": "tool_call", "name": step.tool, "args": resolved_args,
-               "step_idx": idx, "step_id": step.id}
-        tr = dispatch(step.tool, resolved_args, budget=budget)
-        results_by_id[step.id] = (
-            tr.data if (tr and tr.data is not None) else None
-        )
-        yield {"event": "tool_result", "name": step.tool,
-               "ok": tr.ok, "ms": tr.runtime_ms,
-               "summary": tr.to_llm_string(max_chars=240),
-               "step_idx": idx, "step_id": step.id}
-        if not tr.ok and not step.optional:
-            if dependents.get(step.id):
-                # Cascade abort: downstream needs this output
-                yield {"event": "done", "kind": "results_partial"}
-                return
-            # Leaf failure → keep streaming the rest
+        if stopped():
+            break
+        if expired():
+            yield exhausted()
+            break
+        if spec:
+            args = _spec_mod.resolve_refs(step.args, values)
+            if not isinstance(args, dict):
+                args = {}
+        else:
+            args = _inject(step.args, rr.results, step.depends_on, step.inject_result_as)
+            if args is None:
+                # Keep the skipped rank aligned with linear dependencies.
+                placeholder, reason = _skip_for_empty_injection(plan, step, rr.results)
+                rr.results.append(placeholder)
+                yield emit("step_skip", reason=reason)
+                continue
+        if budget is not None and count >= budget.tool_calls_max:
+            yield exhausted()
+            break
+        yield emit("step_start", args=args)
+        # Downstream can cancel or introduce backpressure at any yield.
+        if stopped():
+            break
+        if expired():
+            yield exhausted()
+            break
+        result = dispatch(step.tool, args, budget=budget)
+        count += 1
+        rr.results.append(result)
+        if spec:
+            values[step.id] = result.data if result.ok else None
+        yield emit("step_done", result=result)
+        if stopped():
+            break
+        if expired():
+            yield exhausted()
+            break
+        # In a DAG, independent siblings can still produce useful evidence.
+        if not result.ok and not step.optional and (not spec or step.id in required_by):
+            break
+    yield rr
 
-    yield {"event": "done", "kind": "results"}
+
+def execute(plan_or_spec: PlanOrSpec, *, budget=None) -> RouterResult:
+    for item in iter_execution(plan_or_spec, budget=budget):
+        if isinstance(item, RouterResult):
+            return item
+    raise RuntimeError("missing router result")
+
+
+def execute_stream(plan_or_spec: PlanOrSpec, *, budget=None, cancel_event=None) -> Iterator[dict]:
+    '''Public compatibility stream backed by the same execution as ask and ask_stream.'''
+    spec = coalesce_timelines(plan_or_spec) if isinstance(plan_or_spec, PlanSpec) else None
+    plan = _spec_stub_query_plan(spec) if spec else plan_or_spec
+    yield {"event": "intent", "label": plan.intent, "explain": plan.explain,
+           "needs_clarify": plan.needs_clarify, **({"via": "v4_llm_planner"} if spec else {})}
+    if not plan.needs_clarify and not plan.out_of_scope_reason:
+        if spec:
+            try:
+                steps = _spec_mod.topological_order(spec)
+            except ValueError:
+                steps = []
+        else:
+            steps = apply_invariants(plan, budget=budget).steps
+        if steps:
+            yield {"event": "plan", "steps": [
+                {"tool": s.tool, "args": s.args, **({"id": s.id, "needs": s.needs} if spec else {})}
+                for s in steps]}
+    for item in iter_execution(plan_or_spec, budget=budget, cancel_event=cancel_event):
+        if cancel_event is not None and cancel_event.is_set():
+            return
+        if isinstance(item, RouterResult):
+            kind = item.kind
+            if kind == "clarify":
+                yield {"event": "clarify", "question": item.message}
+            elif kind == "out_of_scope":
+                yield {"event": "out_of_scope", "reason": item.message}
+            elif item.budget_exceeded or any(
+                    e.kind == "step_done" and not e.optional and not e.result.ok for e in item.events):
+                kind = "results_partial"
+            yield {"event": "done", "kind": kind}
+            return
+        common = {"name": item.tool, "step_idx": item.step_idx}
+        if spec:
+            common["step_id"] = steps[item.step_idx].id
+        if item.kind == "step_start":
+            yield {"event": "tool_call", "args": item.args, **common}
+        elif item.kind == "step_done":
+            result = item.result
+            yield {"event": "tool_result", "ok": result.ok, "ms": result.runtime_ms,
+                   "optional": item.optional,
+                   "summary": result.to_llm_string(max_chars=240) if result.ok else "Tool failed", **common}
+        else:
+            yield {"event": "tool_skip" if item.kind == "step_skip" else item.kind,
+                   "reason": item.reason, **common}

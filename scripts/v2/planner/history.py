@@ -349,7 +349,15 @@ def _is_context_swap(text: str) -> bool:
     """True iff this is an author/book swap follow-up («теперь у X»,
     «а у X»). Used to inherit prior intent while overriding entities
     with what the new turn explicitly named."""
+    if re.search(r"\bсейчас\s*[?!.]*\s*$", text, re.I):
+        text = re.sub(r"\bсейчас\s*[?!.]*\s*$", "", text, flags=re.I)
     return bool(_CONTEXT_SWAP_TRIGGERS.search(text))
+
+
+def local_followup_plan(question: str, history: list[dict] | None):
+    """Resolve explicit operations on the last visible result before LLM planning."""
+    from scripts.v2.planner.followups import resolve
+    return resolve(question, history or [])
 
 
 def is_expansion_followup(text: str) -> bool:

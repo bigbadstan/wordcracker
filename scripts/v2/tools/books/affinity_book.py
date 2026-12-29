@@ -71,7 +71,7 @@ from scripts.v2.contracts.schemas import V1AffinityByBook
     # min_ll and surfaces g2/log_ratio. exclude_stopwords (default) drops
     # function words so the top is content vocabulary. Bump invalidates
     # pre-keyness / pre-stopword rows.
-    wrapper_version="v7-keyness-stopwords",
+    wrapper_version="v8-filter-before-limit",
 )
 @v1_contract(v1_fn="scripts.learning_tools.affinity_by_book",
              schema=V1AffinityByBook)
@@ -103,8 +103,11 @@ def affinity_by_book(pg_id: str, top: int = 50,
     # (learning_words «results» vs «words»). Read both keys; promote
     # the non-empty one to canonical «top_words» for downstream.
     from scripts.v2.tools._retry_on_empty import retry_with_lower_threshold
+    # v1 sizes its POS pool from top. Give short lists the same candidate
+    # pool as a standard 30-word query, including on threshold retries.
+    candidate_top = 30 if 0 < top < 30 else top
     v1_args = {
-        "pg_id": pg_id, "top": top, "pos_filter": pos_filter,
+        "pg_id": pg_id, "top": candidate_top, "pos_filter": pos_filter,
         "min_corpus_count": min_corpus_count,
         "exclude_proper_nouns": exclude_proper_nouns,
         "sort_by": sort_by, "exclude_stopwords": exclude_stopwords,
@@ -151,6 +154,8 @@ def affinity_by_book(pg_id: str, top: int = 50,
         # surnames not in the curated set surface here too.
         rows, toponym_dropped = filter_toponyms(rows)
         rows, propn_dom_dropped = filter_propn_dominance(rows)
+        if candidate_top > top:
+            rows = rows[:top]
         if isinstance(raw, dict):
             raw["top"] = rows
             notes = []
