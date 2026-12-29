@@ -511,4 +511,3 @@ test("a malformed or stale acknowledgement cannot mark a dirty account as saved"
     account.model.destroy();
   }
 });
-
