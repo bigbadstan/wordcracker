@@ -7,7 +7,7 @@ import { useChat } from "./store";
 
 interface Notebook {
   get(): {activeId:string|null; items:Array<{id:string;answer_md:string;tables?:Table[]}>};
-  context(): Record<string, unknown>;
+  context(): {version:number;source:{id:string;words:string[];scope:object}|null;selected:string[]};
   commit(research: DoneEnvelope["research"], question:string, answer:string, tables:Table[]): boolean;
   clear(): void;
 }
@@ -21,6 +21,7 @@ declare global {
   type Operation = {action:string; params:Record<string,unknown>};
   var WCAccount: {
     model:Notebook;
+    signal:AbortSignal;
     start(key:string, ready:(model:Notebook)=>void):Promise<void>;
     authHeaders():Record<string,string>;
     check(response:Response):Response;

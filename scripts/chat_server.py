@@ -486,7 +486,7 @@ function render(role, text, extras, partial = false) {
   log.scrollTop = log.scrollHeight;
 }
 
-function renderError(msg, retryText, context) {
+function renderError(msg, retryText, context, payload) {
   const div = document.createElement('div');
   div.className = 'msg error';
   const txt = document.createElement('div');
@@ -498,17 +498,27 @@ function renderError(msg, retryText, context) {
     retry.className = 'retry-scope';
     retry.type = 'button';
     retry.textContent = '↻ повторить';
-    retry.onclick = () => { submit(retryText, context); };
+    retry.onclick = () => {
+      if (context.source && !notebook.get().items.some(item => item.id === context.source.id)) {
+        txt.textContent = 'Исходный результат удалён. Выберите слова заново.';
+        retry.remove();
+        return;
+      }
+      submit(retryText, context, payload);
+    };
     div.appendChild(retry);
   }
   log.appendChild(div);
   log.scrollTop = log.scrollHeight;
 }
 
-async function submit(text, context = notebook.context()) {
-  if (send.disabled) return;
+async function submit(text, context = notebook.context(), payload) {
+  if (send.disabled || WCAccount.signal.aborted) return;
   hideSuggestionsOnSubmit();
   const history = loadHistory();
+  // A retry replays the original branch, even after other successful turns.
+  // Append its new answer to the current transcript without rolling it back.
+  payload ??= chatPayload(text, history, context);
   history.push({role: 'user', content: text});
   render('user', text);
 
@@ -549,7 +559,7 @@ async function submit(text, context = notebook.context()) {
     const r = await fetch('/api/chat/stream', {
       method: 'POST',
       headers: {'Content-Type': 'application/json', ...WCAccount.authHeaders()},
-      body: chatPayload(text, history.slice(0, -1), context),
+      body: payload,
       signal: request.signal,
     });
     WCAccount.check(r);
@@ -662,7 +672,7 @@ async function submit(text, context = notebook.context()) {
 
     if (final?.stop_reason === 'max_iterations' && (typeof answerText !== 'string' || !answerText.trim())) {
       live.remove();
-      renderError('Достигнут лимит времени или шагов. Попробуйте сузить запрос.', text, context);
+      renderError('Достигнут лимит времени или шагов. Попробуйте сузить запрос.', text, context, payload);
       return;
     }
     if (!final || typeof answerText !== 'string' || !answerText.trim()) {
@@ -739,6 +749,7 @@ async function submit(text, context = notebook.context()) {
         try {
           const r = await fetch('/api/flag_bad_answer', {
             method: 'POST',
+            signal: WCAccount.signal,
             headers: {'Content-Type': 'application/json', ...WCAccount.authHeaders()},
             body: JSON.stringify({
               question: text,
@@ -750,7 +761,7 @@ async function submit(text, context = notebook.context()) {
               render_meta: final ? (final.render_meta || null) : null,
               critic_summary: criticInfo ? criticInfo.summary : null,
               user_note: note,
-              history: history.slice(-10),
+              history: [...JSON.parse(payload).history, {role:'user', content:text}].slice(-10),
             }),
           });
           WCAccount.check(r);
@@ -816,7 +827,7 @@ async function submit(text, context = notebook.context()) {
       history.push({role: 'assistant', content: answerText, partial: incomplete});
       saveHistory(history);
     } else {
-      renderError('Ответ неполный и не добавлен в историю.', text, context);
+      renderError('Ответ неполный и не добавлен в историю.', text, context, payload);
     }
     log.scrollTop = log.scrollHeight;
     // v2.5: refresh the footer immediately so user sees the new
@@ -826,7 +837,7 @@ async function submit(text, context = notebook.context()) {
     const visible = live.isConnected;
     live.remove();
     if (visible) renderError(timedOut ? 'Истекло время ожидания.'
-      : request.signal.aborted ? 'Запрос отменён.' : 'Ответ прерван.', text, context);
+      : request.signal.aborted ? 'Запрос отменён.' : 'Ответ прерван.', text, context, payload);
   } finally {
     clearInterval(timer);
     clearTimeout(timeout);
@@ -837,7 +848,7 @@ async function submit(text, context = notebook.context()) {
     activeRequest = null;
     cancel.hidden = true;
     send.disabled = false;
-    workspace.busy(false);
+    if (!WCAccount.signal.aborted) workspace.busy(false);
     send.textContent = 'send';
     q.focus();
   }
@@ -941,7 +952,7 @@ function useExample(text) {
 // the last successful values.
 async function refreshStats() {
   try {
-    const r = await fetch('/api/stats', {cache: 'no-store'});
+    const r = await fetch('/api/stats', {cache: 'no-store', signal: WCAccount.signal});
     if (!r.ok) return;
     const s = await r.json();
     const total = s.total || 0;
@@ -964,7 +975,15 @@ async function refreshStats() {
   } catch (e) { /* silent */ }
 }
 refreshStats();
-setInterval(refreshStats, 10000);
+const statsTimer = setInterval(refreshStats, 10000);
+WCAccount.signal.addEventListener('abort', () => {
+  clearInterval(statsTimer);
+  activeRequest?.abort();
+  transcript = [];
+  q.value = '';
+  log.replaceChildren();
+  workspace.destroy();
+}, {once:true});
 
 // v2.5 onboarding: show first-visit splash. Suppress on returning users
 // (localStorage flag set on dismiss).

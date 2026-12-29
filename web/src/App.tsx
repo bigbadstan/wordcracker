@@ -37,6 +37,8 @@ function Progress() {
 export function App() {
   const s = useChat();
   const critic = s.status === "done" && !s.partial && s.trace.find(t => t.kind === "critic");
+  const retry = s.status === "streaming" ? undefined : s.retry?.research;
+  const words = retry?.selected.length ? retry.selected : retry?.source?.words;
 
   return (
     <div className="app">
@@ -56,7 +58,7 @@ export function App() {
           disabled={s.status === "streaming"}
         />
         <button type="submit" disabled={s.status === "streaming" || !s.question.trim()}>
-          {s.status === "streaming" ? "…" : s.status === "error" ? "Повторить" : "Спросить"}
+          {s.status === "streaming" ? "…" : s.retry ? "Повторить" : "Спросить"}
         </button>
         {s.status === "streaming" && (
           <button type="button" onClick={s.abort}>
@@ -72,6 +74,11 @@ export function App() {
           только данные
         </label>
       </form>
+      {retry && retry.source && <div className="notice" role="status">
+        Повтор сохранит исходный выбор{words?.length ? " · " + words.slice(0, 5).join(", ") +
+          (words.length > 5 ? " и ещё " + (words.length - 5) : "") : ""}.
+        Чтобы задать новый вопрос, измените текст.
+      </div>}
 
       <Research />
       {s.status === "streaming" && <Progress />}

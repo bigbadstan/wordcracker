@@ -3,6 +3,7 @@
 (() => {
   "use strict";
   let csrf = "", model = null, expired = false;
+  const session = new AbortController();
   const authHeaders = () => csrf ? {"X-WC-CSRF": csrf} : {};
   const channel = "BroadcastChannel" in window ? new BroadcastChannel("wc-account-v1") : null;
   const element = (tag, text) => {
@@ -12,10 +13,11 @@
   };
 
   async function post(path, body = {}) {
+    const timeout = AbortSignal.timeout(15000);
     const response = await fetch("/api/account/" + path, {
       method:"POST", credentials:"same-origin", cache:"no-store", redirect:"error",
       headers:{"Content-Type":"application/json", "X-WC-Client":"1", ...authHeaders()},
-      body: JSON.stringify(body), signal: AbortSignal.timeout(15000)
+      body: JSON.stringify(body), signal: AbortSignal.any?.([session.signal, timeout]) ?? timeout
     });
     if (!response.ok) throw Object.assign(new Error("Account unavailable"), {status:response.status});
     return response.json();
@@ -24,6 +26,7 @@
   function lock(message) {
     if (expired) return;
     expired = true;
+    session.abort();
     model?.destroy();
     csrf = "";
     const panel = element("main", "");
@@ -43,6 +46,11 @@
   }
 
   function showLogin(info) {
+    if (channel) channel.onmessage = event => {
+      if (event.data !== "changed" || expired) return;
+      lock("Аккаунт изменился. Обновляем страницу…");
+      location.reload();
+    };
     const box = document.getElementById("wc-gate");
     box.className = "wc-login";
     const target = element("div", "");
@@ -56,14 +64,17 @@
     sdk.src = "https://accounts.google.com/gsi/client";
     sdk.onerror = () => lock("Не удалось загрузить вход через Google. Проверьте соединение.");
     sdk.onload = () => {
+      if (expired) return;
       try {
         window.google.accounts.id.initialize({
           client_id: info.clientId, nonce: info.nonce, auto_select:false,
           callback: async ({credential}) => {
+            if (expired || target.hidden) return;
             target.hidden = true;
             status.textContent = "Открываю блокнот…";
             try {
-              await post("google", {credential});
+              await post("google", {credential, nonce: info.nonce});
+              if (expired) return;
               channel?.postMessage("changed");
               location.reload();
             } catch { lock("Не удалось подтвердить вход. Попробуйте ещё раз."); }
@@ -98,7 +109,8 @@
     logout.onclick = async () => {
       logout.disabled = true;
       try {
-        if (!await model.flush() && !confirm("Есть несохранённые изменения. Выйти и потерять их?")) return;
+        const saved = await model.flush();
+        if (expired || (!saved && !confirm("Есть несохранённые изменения. Выйти и потерять их?"))) return;
         await post("logout");
         channel?.postMessage("changed");
         ended();
@@ -132,9 +144,20 @@
 
   function history() {
     const saved = model?.get().items || [];
-    return saved.filter(r => r.answer_md && r.question).slice(-25).flatMap(r => [
-      {role:"user", content:r.question}, {role:"assistant", content:r.answer_md}
-    ]);
+    // Match clean_history's UTF-8 JSON budget, including spaces after
+    // separators. Keep a contiguous suffix of complete question/answer pairs.
+    const encoder = new TextEncoder(), turns = [];
+    let size = 2; // outer []
+    for (let i = saved.length - 1; i >= 0 && turns.length < 50; i--) {
+      const r = saved[i];
+      if (!r.answer_md || !r.question) continue;
+      const pair = [{role:"user", content:r.question}, {role:"assistant", content:r.answer_md}];
+      size += encoder.encode(JSON.stringify(pair)).length - 2 + (turns.length ? 1 : 0) + 4 * pair.length;
+      if (size > 65536) break;
+      turns.unshift(...pair);
+    }
+    return turns;
   }
-  window.WCAccount = Object.freeze({start, get model() {return model;}, history, authHeaders, check});
+  window.WCAccount = Object.freeze({start, get model() {return model;}, history, authHeaders, check,
+    signal: session.signal});
 })();

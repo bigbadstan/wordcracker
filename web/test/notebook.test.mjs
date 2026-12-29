@@ -352,6 +352,38 @@ function signedIn(options) {
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
+test("decode a full 2 MiB remote state, reserve 64 bytes for the POST envelope on save", async () => {
+  const limit = 2 * 1024 * 1024;
+  const state = {items:[{...wire("one",{words:["fog"]}).result,question:"Q",answer_md:"я"}],
+    collections:[],activeId:"one",selected:[]};
+  state.items[0].answer_md += "x".repeat(limit - Buffer.byteLength(JSON.stringify(state)));
+  assert.equal(Buffer.byteLength(JSON.stringify(state)), limit);
+  const writes = [];
+  const {model} = signedIn({state, save:async (data,v) => {
+    writes.push(data);
+    return {revision:v+1};
+  }});
+  assert.equal(model.get().items[0].answer_md,state.items[0].answer_md);
+  assert.equal(model.select([]), false);
+  assert.match(model.get().notice,/не помещается/);
+  assert.equal(writes.length,0);
+  state.items[0].answer_md = state.items[0].answer_md.slice(0,-64);
+  const {model:exact} = signedIn({state, save:async (data,v) => {
+    writes.push(data);
+    return {revision:v+1};
+  }});
+  assert.ok(exact.select([]));
+  assert.ok(await exact.flush());
+  assert.equal(Buffer.byteLength(JSON.stringify(writes[0])),limit-64);
+  assert.ok(Buffer.byteLength(JSON.stringify({state:writes[0],revision:Number.MAX_SAFE_INTEGER})) <= limit);
+  assert.equal(exact.select(["fog"]),false);
+  assert.ok(exact.commit(wire("next"), "Q", "OK"));
+  assert.ok(await exact.flush());
+  assert.equal(writes.length,2);
+  assert.equal(writes[1].items.length,1);
+  assert.equal(writes[1].items[0].id,"next");
+});
+
 test("remote edit bursts coalesce, serialize revisions and hydrate on another device without localStorage", async () => {
   const writes = [], resolve = [];
   const account = signedIn({save(data, revision) {

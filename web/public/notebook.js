@@ -140,10 +140,12 @@
   function pack(next, notes, remote) {
     // Budget the complete serialized record in UTF-8. Never shorten a snapshot
     // or remove a named list. Keep the active branch as long as possible.
+    // The proxy also counts the surrounding {state, revision} POST envelope.
+    const limit = remote ? MAX_BYTES - 64 : MAX_BYTES;
     const stored = remote ? next : {version: 1, revision: newId(), ...next};
     let raw = encode(stored);
     let remaining = bytes(raw);
-    if (remaining <= MAX_BYTES && next.items.length <= MAX_HISTORY) return raw;
+    if (remaining <= limit && next.items.length <= MAX_HISTORY) return raw;
     const byId = new Map(next.items.map(item => [item.id, item]));
     const branch = new Set();
     for (let item = byId.get(next.activeId); item && !branch.has(item.id); item = byId.get(item.parent_id)) {
@@ -153,11 +155,11 @@
       .sort((a, b) => Number(branch.has(a.id)) - Number(branch.has(b.id)));
     const removed = new Set();
     for (const r of candidates) {
-      if (remaining <= MAX_BYTES && next.items.length - removed.size <= MAX_HISTORY) break;
+      if (remaining <= limit && next.items.length - removed.size <= MAX_HISTORY) break;
       remaining -= bytes(encode(r)) + Number(next.items.length - removed.size > 1);
       removed.add(r.id);
     }
-    check(remaining <= MAX_BYTES, "Результат не помещается в блокнот. Прежние записи сохранены.");
+    check(remaining <= limit, "Результат не помещается в блокнот. Прежние записи сохранены.");
     next.items = next.items.filter(r => !removed.has(r.id));
     raw = encode({...stored, items: next.items});
     notes.push("Достигнут лимит истории. Удалено старых результатов — " + removed.size + ".");
