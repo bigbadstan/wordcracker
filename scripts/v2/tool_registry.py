@@ -272,7 +272,12 @@ def dispatch(name: str, args: dict | None = None, *, budget=None) -> ToolResult:
         except Exception as e:
             log.warning("cache_get failed for %s: %s", name, e)
 
-    eff_timeout = effective_timeout_s(spec.timeout_s, budget)
+    # Only the matching, single full-corpus scan may use the remaining
+    # 90s envelope. Never replace a tighter explicit tool timeout.
+    ceiling = spec.timeout_s
+    if ceiling == DEFAULT_TOOL_TIMEOUT_S and getattr(budget, "scan_tool", None) == name:
+        ceiling = 90
+    eff_timeout = effective_timeout_s(ceiling, budget)
     t0 = time.perf_counter()
     try:
         # Phase 5 chokepoint: effective timeout = min(spec, budget.remaining).
@@ -280,13 +285,13 @@ def dispatch(name: str, args: dict | None = None, *, budget=None) -> ToolResult:
             result = spec.fn(**args)
     except TimeoutError as e:
         log.warning("tool %s timed out after %ds (spec=%ds, budget=%s)",
-                    name, eff_timeout, spec.timeout_s,
+                    name, eff_timeout, ceiling,
                     f"{budget.remaining_s():.1f}s" if budget is not None else "none")
         result = ToolResult.fail(
             tool=name, err_type="timeout",
             message=str(e),
             details={"timeout_s": eff_timeout,
-                     "spec_timeout_s": spec.timeout_s,
+                     "spec_timeout_s": ceiling,
                      "budget_bound": budget is not None,
                      "wall_clock_ms": now_ms_since(t0)},
             retryable=True,

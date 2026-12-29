@@ -1837,10 +1837,10 @@ def _find_lang_hint(text: str) -> str | None:
 
 
 _EXCLUDE_ARCHAIC_PATTERNS = re.compile(
-    r"\bбез\s+архаизм\w*|"
+    r"\b(?:без|не\s+содержащ\w+|не\s+содержат|исключая)\s+"
+    r"[«“\"']?(?:архаизм\w*|архаичн\w+)\b|"
     r"\bне\s+архаичн\w+|"
-    r"\bno\s+archaic|"
-    r"\bexclude\s+archaic|"
+    r"\b(?:no|without|exclude|excluding)\s+[«“\"']?(?:archaic|archaisms?)\b|"
     r"\bсовременн\w+\s+язык|"
     r"\bmodern\s+(?:english|language)",
     re.IGNORECASE,

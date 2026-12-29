@@ -102,6 +102,8 @@ READING_LEVEL_RE = re.compile(
     rf"\b[abc][12]\b.{{0,65}}\b{_READ_QUESTION}\b|"
     r"\b(?:книги|романы)\s+(?:на\s+\w+(?:\s+языке)?\s+)?"
     r"(?:подойдут\s+)?для\s+(?:уровн\w+\s+)?[abc][12]\b|"
+    r"\b(?:книги|романы)\s+на\s+\w+(?:\s+языке)?\s+[abc][12]\b|"
+    r"\b(?:books|novels)\s+(?:in\s+\w+\s+)?for\s+(?:level\s+)?[abc][12]\b|"
     r"\b(?:книги|романы|книг)\s+\w+\s+(?:авторов|писателей)\s+"
     r"(?:для|на|с)\s+(?:уровн\w+\s+)?[abc][12]\b", re.I,
 )
@@ -143,6 +145,24 @@ EXPLICIT_TEXT_LANGUAGE_RE = re.compile(
     r"(?P<fr>французском|french)|(?P<de>немецком|german)|"
     r"(?P<es>испанском|spanish)|(?P<it>итальянском|italian))\b", re.I,
 )
+
+
+def conflicting_book_languages(text: str) -> bool:
+    """Distinguish two exclusive language requirements from alternatives or origin."""
+    if not re.search(r"\b(?:книг\w*|роман\w*|books?|novels?)\b", text, re.I):
+        return False
+    previous = None
+    for current in EXPLICIT_TEXT_LANGUAGE_RE.finditer(text):
+        if not re.search(r"\b(?:только|only)\s+$", text[:current.start()], re.I):
+            continue
+        if (previous and previous.lastgroup != current.lastgroup
+                and re.fullmatch(r"\s*,?\s*(?:и|and)\s+(?:только|only)\s+",
+                                 text[previous.end():current.start()], re.I)):
+            return True
+        previous = current
+    return False
+
+
 BOOK_POPULARITY_RE = re.compile(
     r"\bсам(?:ые|ых)\s+(?:популярн|скачиваем)\w*\s+книг(?:и)?\b", re.I,
 )

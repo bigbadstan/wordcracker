@@ -901,7 +901,7 @@ def _v5_pipeline_envelope(question: str, *, engine: str = "v2"):
         return None
 
 
-def _v5_budget_from_envelope(envelope, *, intent_label: str | None = None):
+def _v5_budget_from_envelope(envelope, *, intent_label: str | None = None, steps=()):
     """v5 Phase 5 — derive a RequestBudget for the router from the v5
     envelope. Returns None when envelope absent → router runs unbounded
     (legacy behaviour preserved when flag off).
@@ -919,7 +919,8 @@ def _v5_budget_from_envelope(envelope, *, intent_label: str | None = None):
         return None
     try:
         from scripts.v2 import budget as _b
-        b = _b.RequestBudget.for_intent(intent_label)
+        single_tool = steps[0].tool if len(steps) == 1 else None
+        b = _b.RequestBudget.for_intent(intent_label, single_tool=single_tool)
         # Phase 5: anchor budget clock to envelope start so remaining_s()
         # automatically subtracts planner / entity-resolution elapsed time.
         # dispatch chokepoint uses min(spec.timeout_s, budget.remaining_s)
@@ -1347,7 +1348,7 @@ def ask(
         # the 35-label taxonomy when rules + history both miss.
         #
         # Sprint 14 round 2 escalation: not just intent, also entities.
-        if intent.label == "clarify":
+        if intent.label == "clarify" and not intent.confidence:
             try:
                 from scripts.v2.planner import llm_intent
                 full = llm_intent.classify_and_extract(question, history)
@@ -1550,7 +1551,7 @@ def ask(
     if not v4_planner_used and not v4_followup_used:
         rr = router_mod.execute(
             plan,
-            budget=_v5_budget_from_envelope(_v5_env, intent_label=intent.label),
+            budget=_v5_budget_from_envelope(_v5_env, intent_label=intent.label, steps=plan.steps),
         )
 
     render_meta: dict = {}
@@ -1847,7 +1848,7 @@ def ask_stream(
     # LLM fallback for free-form phrasings (Sprint 13/14). Skip when v4
     # followup already produced something.
     if (not v4_followup_used and v4_followup_report is None
-            and intent.label == "clarify"):
+            and intent.label == "clarify" and not intent.confidence):
         try:
             from scripts.v2.planner import llm_intent
             full = llm_intent.classify_and_extract(question, history)
@@ -2017,7 +2018,7 @@ def ask_stream(
         # path respects the per-request envelope (was unbounded — last
         # known runaway path in the streaming branch).
         _v5_stream_budget = _v5_budget_from_envelope(
-            _v5_env, intent_label=intent.label)
+            _v5_env, intent_label=intent.label, steps=plan.steps)
         for idx, step in enumerate(plan.steps):
             # use the same injector logic the non-streaming router uses
             args = router_mod._inject(step.args, results, step.depends_on,

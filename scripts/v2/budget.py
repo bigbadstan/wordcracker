@@ -187,6 +187,10 @@ class RequestBudget:
     sized_for_intent: str | None = None
     ts_start: float = field(default_factory=time.perf_counter)
 
+    # A single cold scan can take a minute even on an otherwise idle host.
+    # Multi-step plans must retain the original, smaller shared envelope.
+    scan_tool: str | None = None
+
     def remaining_s(self) -> float:
         """Seconds left in the envelope. Negative = already over budget;
         callers should treat <=0 as «no time, fail fast»."""
@@ -199,8 +203,13 @@ class RequestBudget:
         self.ts_start = ts_start
 
     @classmethod
-    def for_intent(cls, intent: str | None) -> "RequestBudget":
+    def for_intent(cls, intent: str | None, *, single_tool: str | None = None) -> "RequestBudget":
         wc = INTENT_BUDGETS_S.get(intent or "", DEFAULT_WALL_CLOCK_MAX_S)
+        if (intent, single_tool) in {
+            ("word_timeline", "word_freq_timeline"),
+            ("period_vocab", "top_ngrams_by_author"),
+        }:
+            return cls(wall_clock_s=90.0, sized_for_intent=intent, scan_tool=single_tool)
         # Hard ceiling — never above 90s even for heavy composites.
         wc = min(wc, 90.0)
         return cls(wall_clock_s=wc, sized_for_intent=intent)

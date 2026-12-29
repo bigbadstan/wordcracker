@@ -21,7 +21,7 @@ from typing import Pattern
 
 from scripts.v2.patterns.registry import (
     BOOK_ORIGIN_RE, BOOK_POPULARITY_RE, BOOK_SIGNATURE_POS_RE, READING_LEVEL_RE, WORD_TREND_RE,
-    WORD_SENTENCE_RE,
+    WORD_SENTENCE_RE, conflicting_book_languages,
 )
 
 
@@ -1704,6 +1704,9 @@ def classify(text: str) -> IntentMatch:
     # "what does X mean" rule nor any words in the sentence may reroute it.
     if WORD_SENTENCE_RE.fullmatch(s):
         return IntentMatch("word_contexts", 0.98, WORD_SENTENCE_RE.pattern)
+    if conflicting_book_languages(s):
+        # A known conflict needs the user's choice, not inference by the model.
+        return IntentMatch("clarify", 1.0, "exclusive-book-languages")
     best: IntentMatch | None = None
     best_pri: int | None = None
     for pat, intent, conf in _SORTED_RULES:

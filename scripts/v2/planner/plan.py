@@ -27,6 +27,7 @@ invariants. No `_plan_*` body lives here.
 from __future__ import annotations
 
 from scripts.v2.planner.entities import Entities
+from scripts.v2.patterns.registry import conflicting_book_languages
 
 # --- types + shared helpers (defined in builders/_common.py) ---
 from scripts.v2.planner.builders._common import (
@@ -191,6 +192,18 @@ def _regex_to_canonical(regex: str | None) -> str | None:
 
 
 def build(intent: str, entities: Entities) -> QueryPlan:
+    raw = (entities.raw_misc or {}).get("raw_text", "")
+    if intent == "clarify" and conflicting_book_languages(raw):
+        return QueryPlan(
+            intent="clarify", entities=entities, steps=[],
+            needs_clarify=True, authoritative_clarify=True,
+            clarify_question=(
+                "Указаны два взаимоисключающих условия. Какой язык книги выбрать?"
+                if "только" in raw.lower() else
+                "The two language requirements conflict. Which language should I use?"
+            ),
+            explain="conflicting exclusive book languages",
+        )
     fn = PLAN_BUILDERS.get(intent)
     if fn is None:
         # Sprint 19+ — smart recipe when entities are rich

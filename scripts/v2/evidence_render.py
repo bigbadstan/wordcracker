@@ -433,6 +433,115 @@ def _ranked_books(plan: QueryPlan, results: list[ToolResult], ru: bool) -> str |
     return "\n\n".join(sections)
 
 
+def _timeline(args: dict, result: ToolResult, ru: bool) -> str:
+    """Only validated, non-overlapping decades. Never interpolate missing rows."""
+    d, q = result.data, result.query
+    word = args["word"].strip().lower()
+    requested, basis = args.get("basis", "auto"), d["basis"]
+    fallback = requested == "pub_year" and basis == "auto" and d.get("basis_originally_requested") == requested
+    if (q["word"].strip().lower() != word or d["word"] != word
+            or q.get("basis", "auto") != requested or (requested != basis and not fallback)
+            or any(obj.get("bucket_years") != 10 for obj in (args, q, d))
+            or any(w.code not in {"sparse_timeline", "basis_auto_fallback"} for w in result.warnings)):
+        raise ValueError("timeline scope")
+    axis = {
+        "auto": ("Использован год издания, а при его отсутствии — год рождения автора плюс тридцать лет.",
+                 "Publication year where available, otherwise the author’s birth year plus thirty years."),
+        "birth": ("Приближённая датировка — год рождения автора плюс тридцать лет.",
+                  "Dates are estimated from the author’s birth year plus thirty years."),
+        "pub_year": ("Учтены только книги с известным годом издания.",
+                     "Only books with a known publication year are included."),
+    }[basis][0 if ru else 1]
+    parts = [("### Частота слова " if ru else "### Frequency of ") + _label(word)]
+    if fallback:
+        parts.append("Недостаточно данных только по датам издания. Использована смешанная датировка." if ru else
+                     "Publication dates alone gave insufficient evidence. Mixed dating is used instead.")
+    parts.append(axis)
+    parts.append("Частота на миллион токенов рассчитана по всем токенам каждого периода. "
+                 "Показаны десятилетия с данными как минимум по трём книгам." if ru else
+                 "Rates use all tokens in each decade, per million. At least three books per decade are required.")
+    rows, gaps = [], []
+    previous = None
+    for b in d["timeline"]:
+        start, end, books = b["bucket_start"], b["bucket_end"], b["books"]
+        total, count = b["total_tokens"], b["occurrences"]
+        if (any(type(x) is not int for x in (start, end, books, total, count))
+                or not 1500 <= start <= 2030 or start % 10 or end != start + 9
+                or books < 3 or total < books or not 0 <= count <= total
+                or previous is not None and start <= previous
+                or b["per_million"] != round(1_000_000 * count / total, 2)):
+            raise ValueError("invalid timeline bucket")
+        if previous is not None and start > previous + 1:
+            gaps.append(f"{previous + 1}–{start - 1}")
+        previous = end
+        rows.append([f"{start}–{end}", str(books), str(total), str(count), _number(b["per_million"])])
+    if len(rows) < 3:
+        parts.append("Мало периодов для оценки динамики." if ru else "Too few periods to infer a trend.")
+    if gaps:
+        parts.append(("Нет наблюдений за " if ru else "No observations for ") + ", ".join(gaps)
+                     + (". Частота неизвестна." if ru else ". The frequency is unknown."))
+    headers = (["Десятилетие", "Книг", "Токенов", "Вхождений", "На миллион"] if ru else
+               ["Decade", "Books", "Tokens", "Occurrences", "Per million"])
+    parts.append(md_table(headers, rows) if rows else ("Нет данных." if ru else "No data."))
+    return "\n\n".join(parts)
+
+
+def _period_words(args: dict, result: ToolResult, ru: bool) -> str:
+    d, q = result.data, result.query
+    start, end = args["year_from"], args["year_to"]
+    used, matched, cap = d["books_used"], d["books_matched"], d["max_books"]
+    if (any(type(x) is not int for x in (start, end, used, matched, cap, args["top"]))
+            or start > end or not 0 < used <= min(matched, cap)
+            or d["books_capped"] is not (matched > cap)
+            or any(q.get(k) != v for k, v in args.items())
+            or d["n"] != 1 or d["author_regex"] != ".*" or d.get("pos_filter")
+            or q.get("semantic_class") or result.warnings):
+        raise ValueError("period scope")
+    parts = [f"### {start}–{end}",
+             ("Период определён приблизительно по году творческой активности — год рождения автора плюс "
+              "тридцать лет. Фильтр применяется к авторам. Дата издания книги может отличаться." if ru else
+              "The period uses the author’s birth year plus thirty years as an estimate of writing activity. "
+              "The publication year may differ."),
+             (f"Под фильтр попало книг — {matched}. В подсчёт вошло {used}." if ru else
+              f"Books matching the filter — {matched}. Books counted — {used}.")]
+    if matched > cap:
+        parts.append(f"Из подходящих книг отобраны первые {cap} по числу скачиваний." if ru else
+                     f"The sample was limited to the {cap} most downloaded matching books.")
+    parts.append("Ранжирование по числу вхождений без стоп-слов. Степень характерности для эпохи "
+                 "относительно других периодов не измерялась." if ru else
+                 "Ranked by raw counts excluding stop words. Distinctiveness against other periods was not measured.")
+    rows = []
+    for item in d["top"]:
+        count = item["count"]
+        if type(count) is not int or count < 1 or (rows and count > int(rows[-1][1])):
+            raise ValueError("period count")
+        rows.append([_label(item["ngram"]), str(count)])
+    if not rows or len(rows) > args["top"]:
+        raise ValueError("period rows")
+    parts.append(md_table(["Слово", "Вхождений"] if ru else ["Word", "Occurrences"], rows))
+    return "\n\n".join(parts)
+
+
+def _temporal(plan: QueryPlan, result: ToolResult, ru: bool) -> str | None:
+    step = plan.steps[0]
+    a = step.args
+    if not result.ok or plan.render_notes or step.tool != result.tool:
+        return None
+    try:
+        if result.data_validity == DataValidity.BROKEN:
+            raise ValueError("broken data")
+        if (plan.intent == "word_timeline" and step.tool == "word_freq_timeline"
+                and a.get("bucket_years") == 10 and not plan.entities.year_from and not plan.entities.year_to):
+            return _timeline(a, result, ru)
+        if (plan.intent == "period_vocab" and step.tool == "top_ngrams_by_author"
+                and a.get("n") == 1 and a.get("author_regex") == ".*" and a.get("year_from")
+                and a.get("year_to") and not a.get("pos_filter") and not a.get("country")):
+            return _period_words(a, result, ru)
+    except (KeyError, AttributeError, TypeError, ValueError, OverflowError):
+        return "Не удалось подтвердить данные за период." if ru else "Could not verify the period data."
+    return None
+
+
 def _word_meaning(plan: QueryPlan, results: list[ToolResult], ru: bool) -> str | None:
     word = plan.entities.word
     if not word:
@@ -454,11 +563,14 @@ def _word_meaning(plan: QueryPlan, results: list[ToolResult], ru: bool) -> str |
         return (f"В этом предложении **{_label(word)}** означает «{_label(value)}». "
                 "Перевод предложен моделью с учётом контекста." if ru else
                 f"**{_label(word)}** — {_label(value)}\n\nThis is a model-generated interpretation.")
-    if [r.tool for r in results] == ["hybrid_search", "enrich_word", "word_etymology"]:
-        # A semantic neighbour alone is no proof the requested word exists.
-        search, _, etymology = results
+    bundle = ["hybrid_search", "enrich_word", "word_etymology"]
+    if ([s.tool for s in plan.steps] == bundle
+            and [r.tool for r in results] == bundle[:len(results)]):
+        # A semantic neighbour alone is no proof the requested word exists,
+        # even if the budget expired before the optional etymology lookup.
+        search = results[0]
         matches = (search.data or {}).get("matches", []) if search.ok else []
-        if etymology.ok and (etymology.data or {}).get("family_chain"):
+        if len(results) == 3 and results[2].ok and (results[2].data or {}).get("family_chain"):
             return None
         if not any(token.search(str(m.get("snippet") or "")) for m in matches if isinstance(m, dict)):
             return unavailable
@@ -496,6 +608,8 @@ def render_evidence(plan: QueryPlan, results: list[ToolResult], *,
         return None
     ru = any("а" <= c <= "я" or c == "ё" for c in text.lower())
     try:
+        if plan.intent in {"word_timeline", "period_vocab"} and len(plan.steps) == len(results) == 1:
+            return _temporal(plan, results[0], ru)
         if (plan.intent == "word_contexts" and plan.entities.book_id
                 and len(plan.steps) == len(results) == 1 and plan.steps[0].tool == "hybrid_search"):
             return _edition_examples(plan, results[0], ru)

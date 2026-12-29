@@ -252,6 +252,28 @@ def test_english_b1_reading_is_books_sorted_by_ease_and_joined_by_id():
     _assert_audited(text, results, p)
 
 
+@pytest.mark.parametrize("q", [
+    "Посоветуй книги на английском B2 без архаизмов",
+    "Пoсоветуй книги на английском B2 без архаизмов",  # Latin o
+    "Книги на английском B2 без «архаизмов»",
+    "Посоветуй книги на английском B2 без архаичных слов",
+    "Посоветуй книги на английском B2, не содержащие архаизмов",
+    "Recommend books in English for B2 without archaic words",
+    "Recommend books in English for B2 without “archaisms”",
+])
+def test_reading_exclusion_is_disclosed_on_repeat(q):
+    p = _plan(q)
+    assert p.intent == "learning_books" and p.entities.exclude_archaic
+    assert p.steps[0].args == {"lang": "en", "top": 10}
+    pool = _ranked(p, [{"id": "PG1", "title": "Book", "author": "Author", "downloads": 20}])
+    score = _score("PG1", "B2", 58.0)
+    answer = render_evidence(p, [pool, score])
+    assert "B2" in answer and "Book" in answer
+    assert ("Archaic words were not checked" if q.startswith("Recommend") else
+            "Архаизмы отдельно по словам не проверялись") in answer
+    assert render_evidence(_plan(q), [_cached(pool), _cached(score)]) == answer
+
+
 def test_reading_missing_scores_duplicates_and_mismatches_stay_unknown():
     p = _plan("что почитать на B2 без архаизмов")
     pool = _ranked(p, _fixture("rag_tools.top_books_by_downloads")["top"])

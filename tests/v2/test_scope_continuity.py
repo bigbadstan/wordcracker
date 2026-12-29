@@ -49,6 +49,33 @@ def test_language_of_book_is_not_author_origin(q, country, lang):
     assert p.steps[0].args == {"country": country, "lang": lang, "top": 20}
 
 
+@pytest.mark.parametrize("q", [
+    "Какие книги одновременно только на французском и только на английском?",
+    "Recommend books only in English and only in French.",
+])
+def test_incompatible_exclusive_languages_require_clarification(q):
+    p = _plan(q)
+    assert p.needs_clarify and p.authoritative_clarify and not p.steps
+    assert ("language" if q.startswith("Recommend") else "язык") in p.clarify_question
+    with patch.object(rag_v2.obs_mod, "log_request"), \
+            patch("scripts.v2.planner.llm_intent.classify_and_extract") as classify, \
+            patch("scripts.v2.planner.llm_planner.plan_query") as planner:
+        assert rag_v2.ask(q)["answer"] == p.clarify_question
+        events = list(rag_v2.ask_stream(q))
+        assert any(ev.get("text") == p.clarify_question for ev in events)
+        classify.assert_not_called()
+        planner.assert_not_called()
+
+
+@pytest.mark.parametrize("q", [
+    "Recommend books only in English or only in French.",
+    "Recommend books only in English and only in English.",
+    "Посоветуй книги только на английском и только французских авторов",
+])
+def test_alternatives_repetition_and_origin_are_not_conflicts(q):
+    assert not _plan(q).authoritative_clarify
+
+
 def test_author_with_two_geotags_and_incomplete_catalogue():
     metadata = pd.DataFrame([
         (None, "No ID", "A", "['en']", 300),
@@ -231,8 +258,12 @@ def test_unsupported_word_does_not_use_a_semantic_neighbour_as_proof():
     ]
     text = render_evidence(p, results)
     assert "подтвердить" in text and "Выдумка" not in text
+    # The budget may expire before either optional lookup.
+    assert render_evidence(p, results[:1]) == text
+    assert render_evidence(p, results[:2]) == text
     results[0].data["matches"][0]["snippet"] = "One blorfliking."
     assert render_evidence(p, results) is None
+    assert render_evidence(p, results[:2]) is None
 
 
 @pytest.mark.parametrize("sentence,meaning", [
