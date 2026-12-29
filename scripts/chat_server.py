@@ -257,6 +257,10 @@ PAGE = r"""<!doctype html>
   body {height:100dvh}
   #log {min-height:0;overflow-wrap:anywhere}
   .msg {overflow-x:auto}
+  /* Keep words and numeric values intact. Scroll wide tables inside the
+     message instead of breaking a count across several lines. */
+  .msg table {display:block; overflow-x:auto; max-width:100%; overflow-wrap:normal}
+  .msg :is(td, th) {font-variant-numeric:tabular-nums}
   #q {min-width:0}
   @media(max-width:740px) {
     header {flex-wrap:wrap; gap:6px; padding:8px}
@@ -1002,6 +1006,11 @@ for (const m of loadHistory()) {
   render(m.role, m.content, null, m.partial);
 }
 renderSuggestions();
+// The sign-in gate keeps the chat hidden during restore. Wait for the
+// first visible layout, when scrollHeight reflects the restored messages.
+if (transcript.length) requestAnimationFrame(() => {
+  if (log.isConnected) log.scrollTop = log.scrollHeight;
+});
 
 // v5 Phase 5 P8 — composer size cap. B-R14-17 closure: prevent oversized
 // inputs from poisoning localStorage history → next normal request 400'ing.
