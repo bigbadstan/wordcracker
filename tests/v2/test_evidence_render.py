@@ -274,6 +274,22 @@ def test_reading_exclusion_is_disclosed_on_repeat(q):
     assert render_evidence(_plan(q), [_cached(pool), _cached(score)]) == answer
 
 
+def test_reading_disclosure_survives_each_case_sensitive_probe():
+    # Exercise the live client's literal-match contract on cold and cached rows.
+    from scripts.predeploy_probe_suite import evaluate_probe
+    q = "что почитать на B2 без архаизмов"
+    plan = _plan(q)
+    pool = _ranked(plan, [{"id": "PG1", "title": "Book", "author": "Author", "downloads": 20}])
+    score = _score("PG1", "B2", 58.0)
+    probe = {"pass_when": [{"kind": "contains", "field": "answer", "value": "архаизм"}]}
+    for i in range(3):
+        data = [_cached(pool), _cached(score)] if i else [pool, score]
+        answer = render_evidence(_plan(q), data)
+        ok, reasons = evaluate_probe(probe, [], {"answer": answer}, 0, None)
+        assert ok, reasons
+        assert "C2+" in answer and "не проверялись" in answer
+
+
 def test_reading_missing_scores_duplicates_and_mismatches_stay_unknown():
     p = _plan("что почитать на B2 без архаизмов")
     pool = _ranked(p, _fixture("rag_tools.top_books_by_downloads")["top"])

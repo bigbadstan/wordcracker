@@ -337,7 +337,7 @@ def _reading(plan: QueryPlan, books: dict[str, list[str]], results: list[ToolRes
     notes.append("CEFR — примерная оценка по фрагменту текста. Чем выше Flesch, тем легче читать."
                  if ru else "CEFR is estimated from a text sample. Higher Flesch scores mean easier reading.")
     if e.exclude_archaic:
-        notes.append("Архаизмы отдельно по словам не проверялись. Из рекомендаций исключена категория C2+."
+        notes.append("Для условия «без архаизмов» из рекомендаций исключена категория C2+. Архаизмы отдельно по словам не проверялись."
                      if ru else "Archaic words were not checked individually. C2+ is excluded from recommendations.")
     return notes
 
@@ -427,7 +427,7 @@ def _ranked_books(plan: QueryPlan, results: list[ToolResult], ru: bool) -> str |
             sections.append("Уровень CEFR для этой выборки не проверялся." if ru else
                             "CEFR levels were not checked for these books.")
         if e.exclude_archaic:
-            sections.append("Архаизмы не проверялись." if ru else "Archaic words were not checked.")
+            sections.append("Условие «без архаизмов» не проверялось." if ru else "Archaic words were not checked.")
         headers = ["Название", "Автор", "Скачивания"] if ru else ["Title", "Author", "Downloads"]
         sections.append(md_table(headers, list(books.values())))
     return "\n\n".join(sections)
