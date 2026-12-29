@@ -30,15 +30,24 @@ def _plan_corpus_meta(e: Entities) -> QueryPlan:
 def _plan_corpus_extremum(e: Entities) -> QueryPlan:
     """«Самый плодовитый/популярный автор» — singleton case of top_authors_by.
 
-    Picks the metric from raw query text since classifier rules trigger on
-    «плодовитый» (books), «популярный» (downloads), «читаемый» (downloads).
+    For extracted popularity requests, distinguish an explicit metric
+    from the extractor's generic downloads hint. Keep the raw-text
+    fallback for callers that construct Entities without metric hints.
     """
     raw = (e.raw_misc or {}).get("raw_text", "") or ""
     raw_lc = raw.lower()
-    if any(w in raw_lc for w in ("плодовит", "написал", "prolific", "books")):
+    if any(w in raw_lc for w in ("скачив", "скачк", "загруз", "download", "читаем")):
+        metric = "downloads"
+    elif any(w in raw_lc for w in ("плодовит", "написал", "prolific", "books", "книг", "произведен")):
         metric = "books"
-    elif any(w in raw_lc for w in ("популярн", "читаем", "скачиваем",
-                                    "popular", "downloaded", "read")):
+    elif e.top_metric == "downloads" and ("популярн" in raw_lc or "popular" in raw_lc):
+        return QueryPlan(
+            intent="clarify", entities=e, steps=[], needs_clarify=True,
+            authoritative_clarify=True,
+            clarify_question="Как измерять популярность автора — по числу скачиваний или по количеству книг?",
+            explain="author popularity requires a ranking metric",
+        )
+    elif any(w in raw_lc for w in ("популярн", "popular", "read")):
         metric = "downloads"
     else:
         metric = "books"   # safe default

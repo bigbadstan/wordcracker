@@ -161,6 +161,16 @@ class AffinityByAuthorNERShield(unittest.TestCase):
         else:
             sys.modules.pop("learning_tools", None)
 
+    def test_explicit_pos_requires_functioning_tagger(self):
+        for tags in ({"horror": "", "soul": ""}, RuntimeError("tagger unavailable")):
+            with mock.patch.object(rag_tools, "_spacy_pos_tags", side_effect=[tags]):
+                out = rag_tools.affinity_by_author("^Lovecraft, H. P.", pos_filter=["ADJ"])
+                self.assertIn("error", out)
+                self.assertNotIn("top", out)
+        with mock.patch.object(rag_tools, "_spacy_pos_tags", return_value={"horror": "NOUN", "soul": "NOUN"}):
+            out = rag_tools.affinity_by_author("^Lovecraft, H. P.", pos_filter=["ADJ"])
+            self.assertEqual(out["top"], [])
+
     def test_dunwich_dropped_signatures_survive(self):
         out = rag_tools.affinity_by_author(
             "^Lovecraft, H. P.", top=10, min_corpus_count=0)

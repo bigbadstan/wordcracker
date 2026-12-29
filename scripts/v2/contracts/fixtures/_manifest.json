@@ -47,7 +47,7 @@
       "path": "v2/contracts/fixtures/scripts.rag_tools.affinity_by_author.json",
       "size_bytes": 1290,
       "status": "ok",
-      "v1_fingerprint": "49185f7ed5da",
+      "v1_fingerprint": "3cf951a24006",
       "v1_qualname": "scripts.rag_tools.affinity_by_author"
     },
     {
@@ -103,7 +103,7 @@
       "path": "v2/contracts/fixtures/scripts.rag_tools.compare_authors.json",
       "size_bytes": 9320,
       "status": "ok",
-      "v1_fingerprint": "534006892fd6",
+      "v1_fingerprint": "1be5bb2b2511",
       "v1_qualname": "scripts.rag_tools.compare_authors"
     },
     {
@@ -135,7 +135,7 @@
       "path": "v2/contracts/fixtures/scripts.rag_tools.find_words_by_etymology.json",
       "size_bytes": 9406,
       "status": "ok",
-      "v1_fingerprint": "34eb2bb5d042",
+      "v1_fingerprint": "1129846d457d",
       "v1_qualname": "scripts.rag_tools.find_words_by_etymology"
     },
     {

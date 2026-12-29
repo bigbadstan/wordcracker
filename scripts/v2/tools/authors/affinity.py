@@ -202,7 +202,7 @@ def _drop_author_self_name(author_regex: str, words: list[dict]) -> list[dict]:
     # surfaces g2/log_ratio in the view. exclude_stopwords (default) drops
     # closed-class function words so the top is content vocabulary, not
     # her/she/very. Bump invalidates cached pre-keyness / pre-stopword rows.
-    wrapper_version="v7-keyness-stopwords",
+    wrapper_version="v8-selector-cache",
 )
 @v1_contract(v1_fn="scripts.rag_tools.affinity_by_author",
              schema=V1AffinityByAuthor)
@@ -534,7 +534,7 @@ def _attach_affinity_sample(side: dict, selector: str) -> None:
     # cosine_similarity / shared_high_affinity directly per row (E38
     # «—»-in-every-cell symptom). Bump invalidates cached results that
     # lacked the `entities` key.
-    wrapper_version="v7-affinity-sample",
+    wrapper_version="v8-selector-cache",
 )
 @v1_contract(v1_fn="scripts.rag_tools.compare_authors",
              schema=V1CompareAuthors)

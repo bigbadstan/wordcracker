@@ -166,9 +166,53 @@ def _compare(results: list[ToolResult], ru: bool) -> list[str]:
     return sections
 
 
+def _filtered_comparison(plan: QueryPlan, results: list[ToolResult], ru: bool) -> list[str] | None:
+    """Join independent POS-filtered lists by selector, even after partial failure."""
+    authors = [plan.entities.author_regex, *plan.entities.multi_author_regex]
+    pos = plan.entities.pos_filter
+    if (not pos or len(set(authors)) < 2
+            or any("per-author" not in note for note in plan.render_notes)
+            or any(s.tool != "affinity_by_author" or s.args.get("pos_filter") != pos
+                   for s in plan.steps)
+            or any(r.tool != "affinity_by_author" for r in results)):
+        return None
+    sections, lists = [], []
+    for author in authors:
+        matches = [r for r in results if r.query.get("author_regex") == author]
+        r = matches[0] if len(matches) == 1 else None
+        if (r and r.ok and r.query.get("pos_filter") == pos and r.data_validity != DataValidity.BROKEN
+                and all(w.code in {"under_filled", "empty_top"} for w in r.warnings)):
+            try:
+                side = _single(r, ru)
+                words = {row["word"] for row in r.data.get("top", [])}
+            except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+                pass
+            else:
+                sections.extend(side)
+                lists.append(words)
+                continue
+        sections.extend(["### " + _author(author),
+                         "Не удалось подтвердить данные по этому автору." if ru else
+                         "Could not verify this author's results."])
+    if not lists:
+        return None
+    if len(lists) == len(authors) and all(lists):
+        shared = sorted(set.intersection(*lists))
+        if shared:
+            sections.append(("Общие слова в показанных списках — " if ru else
+                             "Words shared by the displayed lists — ") + ", ".join(map(_label, shared)) + ".")
+        else:
+            sections.append("В показанных списках нет общих слов." if ru else
+                            "The displayed lists have no words in common.")
+    return sections
+
+
 def _keyness(plan: QueryPlan, results: list[ToolResult], ru: bool) -> str | None:
     if plan.intent not in {"book_vocab", "author_vocab", "author_compare"}:
         return None
+    if plan.intent == "author_compare" and plan.entities.pos_filter:
+        sections = _filtered_comparison(plan, results, ru)
+        return _format_keyness(sections, ru) if sections else None
     if plan.render_notes or [s.tool for s in plan.steps] != [r.tool for r in results]:
         return None
     if any(not r.ok or not isinstance(r.data, dict)
@@ -197,6 +241,10 @@ def _keyness(plan: QueryPlan, results: list[ToolResult], ru: bool) -> str | None
         sections = _compare(results, ru)
     else:
         return None
+    return _format_keyness(sections, ru)
+
+
+def _format_keyness(sections: list[str], ru: bool) -> str:
     if any(s.startswith("|") for s in sections):
         sections.append(
             "G² показывает статистическую значимость различия, LogRatio — размер эффекта "

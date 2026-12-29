@@ -183,6 +183,12 @@ PRIORITY = {
 }
 
 
+_FREQUENT_WORDS = _re(
+    r"\b(?:част(?:отн)?(?:ые|ое|ых|ого|ым|ыми)\s+слов\w*|"
+    r"(?:frequent|most\s+common)\s+words?)\b"
+)
+
+
 RULES: list[tuple[Pattern[str], str, float]] = [
 
     # ===== introduction =====
@@ -733,6 +739,8 @@ RULES: list[tuple[Pattern[str], str, float]] = [
 
     # ===== author_metadata =====
     (_re(r"когда\s+(родил\w*|умер\w*|жил\w*)"), "author_metadata", 0.9),
+    (_re(r"\b(?:год|дата)\s+(?:рождения|смерти)\b|\bwhen\s+was\s+.{1,64}?\s+born\b"),
+     "author_metadata", 0.9),
     (_re(r"year of (birth|death)"), "author_metadata", 0.9),
     (_re(r"сколько у\s+.{1,40}\s*книг"), "author_metadata", 0.85),
     # Round 3 R20: «сколько у Толстого книг» правильно, но v2.x routed в
@@ -961,9 +969,8 @@ RULES: list[tuple[Pattern[str], str, float]] = [
     # «самое частотное слово X», «топ слов автора Y», «most frequent words
     # of Z» — user wants the raw zipf head, not the affinity head. Plan
     # routes to top_ngrams_by_author(n=1) which returns unigram counts.
-    (_re(r"сам[оы]е\s+част[оы]тн\w+\s+слов"), "author_top_words", 0.95),
+    (_FREQUENT_WORDS, "author_top_words", 0.95),
     (_re(r"топ\s+\d*\s*(част[оы]тн|самых?\s+част)\s+слов"), "author_top_words", 0.9),
-    (_re(r"most\s+frequent\s+words?"), "author_top_words", 0.9),
     # Stan round 2 Q18: «топ-15 биграмм Достоевского» / «топ-15 биграмм у
     # Конан Дойла» — пример из README + clickable chips, должен работать.
     # Биграммы routes through author_top_words → top_ngrams_by_author(n=2)
@@ -1710,6 +1717,11 @@ def classify(text: str) -> IntentMatch:
             if best is None or conf > best.confidence:
                 best = IntentMatch(intent, conf, pat.pattern)
                 best_pri = rule_pri
+    # The generic "words in «title»" affinity rule has higher priority.
+    # An explicit frequency modifier must keep the same raw-count route
+    # with or without quotes. Its builder prefers the book if present.
+    if best and best.label == "book_vocab" and _FREQUENT_WORDS.search(s):
+        return IntentMatch("author_top_words", 0.95, _FREQUENT_WORDS.pattern)
     return best or IntentMatch("clarify", 0.0)
 
 

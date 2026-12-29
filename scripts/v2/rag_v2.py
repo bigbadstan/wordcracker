@@ -149,7 +149,7 @@ Tool trace тебе передан как JSON. Каждая запись — {{
 # `classify_and_extract` for entity-only LLM help.
 _INTENTS_REQUIRING_ENTITIES = {
     "author_vocab":      ("author_regex",),
-    "author_top_words":  ("author_regex",),
+    "author_top_words":  ("author_regex", "book_id", "book_title"),
     "author_compare":    ("author_regex",),
     "author_closest":    ("author_regex",),
     "author_influences": ("author_regex",),

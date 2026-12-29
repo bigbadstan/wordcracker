@@ -143,19 +143,46 @@ def _plan_top_authors(e: Entities) -> QueryPlan:
     )
 
 
+def _wodehouse_metadata_selector(e: Entities) -> str | None:
+    """The extended catalogue also contains C. N. Wodehouse. Keep initials
+    literal and omit parenthetical expansions, which are regex operators."""
+    import re
+
+    if not (e.author_regex or "").startswith("^Wodehouse,"):
+        return None
+    raw = (e.raw_misc or {}).get("raw_text", "")
+    if re.search(r"\b(?:Charles|Nourse|C\.?\s*N|Чарльз\w*)\b", raw, re.I):
+        return r"^Wodehouse, C\. N\."
+    if re.search(r"\b(?:Pelham|Grenville|P\.?\s*G)\b", raw, re.I):
+        return r"^Wodehouse, P\. G\."
+    # A high-prominence match can arrive already expanded by the resolver.
+    if e.author_regex.startswith("^Wodehouse, P. G."):
+        return r"^Wodehouse, P\. G\."
+    if e.author_regex.startswith("^Wodehouse, C. N."):
+        return r"^Wodehouse, C\. N\."
+    if re.search(r"\b[A-Z][a-z]*\.?\s+Wodehouse\b|\bWodehouse,\s*[A-Z]", raw):
+        return None
+    if any(c["name"].startswith("Wodehouse, P. G.") for c in e.author_clarify_candidates):
+        return r"^Wodehouse, P\. G\."
+    return None
+
+
 @_with_author_copyright_check
 def _plan_author_metadata(e: Entities) -> QueryPlan:
     if not e.author_regex:
         return _need_author(e)
-    ambiguous = _ambiguous_author_clarify(e)
-    if ambiguous is not None:
-        return ambiguous
+    author_regex = _wodehouse_metadata_selector(e)
+    if author_regex is None:
+        ambiguous = _ambiguous_author_clarify(e)
+        if ambiguous is not None:
+            return ambiguous
+        author_regex = e.author_regex
     return QueryPlan(
         intent="author_metadata", entities=e,
         steps=[PlanStep(tool="author_metadata",
-                        args={"author_regex": e.author_regex})],
+                        args={"author_regex": author_regex})],
         expected_cost="cheap",
-        explain=f"вызову author_metadata({e.author_regex})",
+        explain=f"вызову author_metadata({author_regex})",
     )
 
 
@@ -292,6 +319,14 @@ def _plan_author_compare(e: Entities) -> QueryPlan:
             clarify_question="Нужны два автора для сравнения. Пример: «сравни Wodehouse и Twain».",
             explain="запросил второго автора",
         )
+    if e.pos_filter and not (e.book_id or e.book_title):
+        # compare_authors has no POS argument. Reuse the vocabulary
+        # builder and its fan-out so every side keeps the same filters.
+        plan = _plan_author_vocab(e)
+        if plan.intent == "author_vocab":
+            plan.intent = "author_compare"
+            plan.steps[0].optional = True  # still try the other side if the first fails
+        return plan
     # Probe both authors first via cheap author_metadata. compare_authors
     # internally rebuilds affinity CSV if missing, which fails silently when
     # the second author has zero books in SPGC (Hemingway etc → corpus-side

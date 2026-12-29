@@ -11,6 +11,7 @@ TOOLS_SPEC   — OpenAI/Ollama-compatible function schemas for tool calling
 TOOL_DISPATCH — name → callable, used by rag_query.py
 """
 import csv
+import hashlib
 import json
 import math
 import os
@@ -159,7 +160,20 @@ def _log(msg: str) -> None:
 
 def _slug(author_regex: str) -> str:
     base = author_regex.lstrip("^").split(",", 1)[0].lower()
-    return re.sub(r"[^a-z0-9]+", "_", base).strip("_") or "author"
+    slug = re.sub(r"[^a-z0-9]+", "_", base).strip("_") or "author"
+    # Reuse precomputed files (including NER-cleaned variants) only
+    # for the same selector. A surname alone can pool several authors.
+    try:
+        meta = json.loads((DERIVED_DIR / f"{slug}_affinity_meta.json").read_text(encoding="utf8"))
+    except (OSError, ValueError):
+        meta = None
+    if isinstance(meta, dict) and meta.get("author_pattern") == author_regex and meta.get("lang") == "en":
+        return slug
+    # Older deployments lack sidecars. Preserve their prefix searches,
+    # but an exact-name lookup must never trust an unverified surname file.
+    if meta is None and not author_regex.endswith("$"):
+        return slug
+    return slug + "_" + hashlib.sha256(author_regex.encode()).hexdigest()[:16]
 
 
 # ChromaDB collection singleton — loads ChromaDB persistent client +
@@ -1228,6 +1242,8 @@ def affinity_by_author(author_regex: str, top: int = 50, min_author_count: int =
             try:
                 tags = _spacy_pos_tags(candidate_pool["word"].tolist())
                 if pos_filter:
+                    if not any(tags.values()):
+                        return {"error": "part-of-speech tagging unavailable"}
                     allowed = {p.upper() for p in pos_filter}
                     keep_mask = candidate_pool["word"].map(
                         lambda w: tags.get(w, "") in allowed
@@ -1240,6 +1256,8 @@ def affinity_by_author(author_regex: str, top: int = 50, min_author_count: int =
                 df = candidate_pool[keep_mask]
             except Exception as e:
                 _log(f"spaCy POS filter failed: {e}")
+                if pos_filter:
+                    return {"error": "part-of-speech tagging unavailable"}
                 propn_dropped = 0
                 df = sorted_df
         else:

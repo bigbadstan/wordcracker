@@ -75,6 +75,54 @@ def test_author_table_keeps_rows_and_partial_filter_disclosure_in_english():
     _assert_audited(text, [r], p)
 
 
+@pytest.mark.parametrize("question,pos,authors", [
+    ("сравни фирменные прилагательные Уайльда и Шоу", "ADJ", ["^Wilde, Oscar$", "^Shaw, Bernard$"]),
+    ("compare signature nouns of Poe and Lovecraft", "NOUN", ["^Poe,", "^Lovecraft,"]),
+])
+def test_compare_keeps_pos_on_both_sides(question, pos, authors):
+    p = _plan(question)
+    assert p.intent == "author_compare"
+    assert [s.args["author_regex"] for s in p.steps] == authors
+    assert all(s.optional and s.tool == "affinity_by_author" and s.args["pos_filter"] == [pos]
+               for s in p.steps)
+    assert _plan("compare Wilde and Shaw").steps[-1].tool == "compare_authors"
+
+
+def test_compare_adj_keeps_valid_side_on_failure_or_disagreement():
+    p = _plan("сравни фирменные прилагательные Уайльда и Шоу")
+    results = []
+    for step, word in zip(p.steps, ("wonderful", "horrible"), strict=True):
+        raw = _fixture("rag_tools.affinity_by_author")
+        raw.update(author_regex=step.args["author_regex"], pos_filter=["ADJ"],
+                   top=[dict(raw["top"][0], word=word)])
+        with patch("scripts.rag_tools.affinity_by_author", return_value=raw):
+            results.append(affinity_by_author(**step.args))
+    a, b = results
+    text = render_evidence(p, [_cached(b), _cached(a)])
+    assert text.index("Wilde, Oscar") < text.index("| wonderful |") < text.index("Shaw, Bernard") < text.index("| horrible |")
+    assert "нет общих слов" in text and "ADJ" in text
+    _assert_audited(text, results, p)
+    failed = ToolResult.fail(tool=a.tool, query=a.query, err_type="internal", message="private")
+    a.data["pos_filter"] = ["NOUN"]
+    for subset in ([failed, b], [b], [a, b], [a, a, b]):
+        text = render_evidence(p, subset)
+        assert "Wilde, Oscar" in text and "Не удалось" in text
+        assert "Shaw, Bernard" in text and "| horrible |" in text
+        assert "wonderful" not in text and "private" not in text and "общих слов" not in text
+
+
+def test_affinity_legacy_csv_reuse_requires_matching_selector(tmp_path, monkeypatch):
+    from scripts import rag_tools
+    monkeypatch.setattr(rag_tools, "DERIVED_DIR", tmp_path)
+    assert rag_tools._slug("^Wilde,") == "wilde"
+    assert rag_tools._slug("^Wilde, Oscar$") != rag_tools._slug("^Wilde, Percival$") != "wilde"
+    (tmp_path / "wilde_affinity_meta.json").write_text(
+        json.dumps({"author_pattern": "^Wilde, Oscar$", "lang": "en"}), encoding="utf8")
+    assert rag_tools._slug("^Wilde, Oscar$") == "wilde"
+    assert rag_tools._slug("^Wilde,") != "wilde"
+    assert rag_tools._slug("^Wilde, Percival$") != "wilde"
+
+
 def test_compare_all_rows_survive_including_end_of_second_author():
     raw = _fixture("rag_tools.compare_authors")
     selectors = [raw[side]["regex"] for side in ("author1", "author2")]
