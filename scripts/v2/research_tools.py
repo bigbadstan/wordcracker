@@ -13,6 +13,7 @@ from html import escape
 import requests
 
 from scripts.v2._types import ToolResult, ToolWarning
+from scripts.v2.lexeme import WORD as _WORD
 from scripts.v2.budget import check_deadline
 from scripts.v2.llm_response import strict_loads
 from scripts.v2.planner.builders._common import PlanStep, QueryPlan
@@ -26,7 +27,6 @@ from scripts.v2.view_types import DataValidity
 _NAME = "research_word_set"
 _PARAMS = {"compare": {"author", "author2"}, "examples": {"author", "pg_id"},
            "translate": set(), "level": set(), "common": set()}
-_WORD = re.compile(r"[a-zA-Z]+(?:['’\-][a-zA-Z]+)*")
 _PG = re.compile(r"PG[1-9][0-9]{0,8}")
 _MODEL = {"translate", "level"}
 

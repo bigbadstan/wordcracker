@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -191,6 +192,29 @@ def _login(headers, body, now):
     return {"ok": True}, [_cookie(CHALLENGE, "", 0), _cookie(SESSION, session, SESSION_TTL)]
 
 
+def _encoded(value):
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+
+
+def _valid_cell(v):
+    return (v is None or isinstance(v, (str, bool)) or
+            isinstance(v, (float, int)) and math.isfinite(v))
+
+
+def _valid_tables(tables):
+    if not isinstance(tables, list) or len(_encoded(tables).encode()) > 65536:
+        return False
+    for table in tables:
+        if not isinstance(table, dict) or not isinstance(table.get("tool"), str):
+            return False
+        cols, rows = table.get("columns"), table.get("rows")
+        if (not isinstance(cols, list) or not cols or not all(isinstance(c, str) for c in cols)
+                or not isinstance(rows, list) or any(not isinstance(r, list)
+                    or len(r) != len(cols) or not all(_valid_cell(v) for v in r) for r in rows)):
+            return False
+    return True
+
+
 def _save(db, subject, body):
     state, revision = body.get("state"), body.get("revision")
     if type(revision) is not int or not 0 <= revision < 2**53 or not isinstance(state, dict):
@@ -200,16 +224,25 @@ def _save(db, subject, body):
     if (not isinstance(items, list) or len(items) > 150 or not isinstance(lists, list)
             or len(lists) > 50 or set(state) != {"activeId", "items", "collections", "selected"}):
         raise Denied(400)
-    seen = set()
+    seen, parents, titles = set(), set(), set()
     active = None
     for item in items:
         if (not isinstance(item, dict) or not isinstance(item.get("question"), str)
                 or not isinstance(item.get("answer_md"), str)
-                or item.get("kind") not in ("scope", "words", "collection")):
+                or not isinstance(item.get("action"), str) or not isinstance(item.get("intent"), str)
+                or item.get("kind") not in ("scope", "words", "collection")
+                or item["kind"] != "scope" and not item.get("words")
+                or "tables" in item and not _valid_tables(item["tables"])
+                or "parent_id" not in item):
             raise Denied(400)
         src = {k: item.get(k) for k in ("id", "scope", "words")}
         validate({"version": 1, "source": src})
-        if src["id"] in seen:
+        parent = item["parent_id"]
+        if parent is not None:
+            if not isinstance(parent, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", parent):
+                raise Denied(400)
+            parents.add(parent)
+        if src["id"] in seen or src["id"] in parents or len(_encoded(src["scope"]).encode()) > 8000:
             raise Denied(400)
         seen.add(src["id"])
         if src["id"] == state["activeId"]:
@@ -220,8 +253,12 @@ def _save(db, subject, body):
     for row in lists:
         if not isinstance(row, dict) or not isinstance(row.get("name"), str) or not 1 <= len(row["name"]) <= 80:
             raise Denied(400)
+        name = row["name"]
+        if not name.strip() or name.strip() != name or re.search(r"[\x00-\x1f\x7f]", name) or name in titles:
+            raise Denied(400)
+        titles.add(name)
         validate({"version": 1, "source": {"id": "list", "scope": {}, "words": row.get("words")}})
-    raw = json.dumps(state, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    raw = _encoded(state)
     if len(raw.encode()) > MAX_STATE:
         raise Denied(413)
     changed = db.execute("UPDATE members SET notebook=?, revision=revision+1 WHERE subject=? AND revision=?",

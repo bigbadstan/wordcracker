@@ -1106,7 +1106,12 @@ def _execution_status(rr, request_budget):
     failed = [e for e in rr.events if e.kind == "step_done" and not e.result.ok]
     if failed and (any(not e.optional for e in failed) or not any(r.ok for r in rr.results)):
         return True, "tool_error"
+    # A comparison covers the explicitly disclosed set of counted books.
+    # Missing editions limit that sample, not the set of selected words.
+    # Keep the tool's PARTIAL validity, sample sizes and warning for export.
     incomplete_set = any(r.tool == "research_word_set" and r.data_validity == "partial"
+                         and (r.query.get("action") != "compare" or
+                              [row["word"] for row in r.data["rows"]] != r.query["words"])
                          for r in rr.results)
     return bool(failed) or incomplete_set, "complete"
 
@@ -1181,6 +1186,16 @@ def _dispatch_render(
         raise RenderCancelled("cancelled before render")
     if evidence_only or _expired(request_budget):
         return _deadline_answer(question, plan, results)
+    if plan.intent == "export_word_list" and plan.entities.raw_misc.get("_prior_words"):
+        words = plan.entities.raw_misc["_prior_words"]
+        fmt = plan.entities.export_format or "csv"
+        if fmt == "json":
+            body = json.dumps(words, ensure_ascii=False)
+        elif fmt == "markdown":
+            body = "\n".join("- " + w for w in words)
+        else:
+            body = "\n".join((["word"] if fmt == "csv" else []) + words)
+        return f"~~~{fmt}\n{body}\n~~~", {"deterministic": True}
     if results and not _detect_user_uploads(results)[0]:
         if len(plan.steps) == 1 and plan.steps[0].tool == "research_word_set":
             ru = any("а" <= c <= "я" or c == "ё" for c in question.casefold())

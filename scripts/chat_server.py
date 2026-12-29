@@ -1368,7 +1368,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(413, "{}", "application/json")
             status, data, cookies = accounts.handle(operation, self.headers, self.rfile.read(length))
             return self._send(status, public_json(data), "application/json; charset=utf-8", cookies)
-        status = accounts.authorize(self.headers)
+        status = accounts.authorize(self.headers) if accounts.enabled() else 200
         if status != 200:
             return self._send(status, "{}", "application/json")
         # S-B8: reject real chat traffic until warmup completes. nginx

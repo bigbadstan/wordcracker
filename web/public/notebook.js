@@ -54,7 +54,7 @@
     const unique = new Set();
     for (const value of values) {
       check(typeof value === "string" && value.trim().length <= 100 &&
-        /^[a-zA-Z]+(?:['’\-][a-zA-Z]+)*$/.test(value.trim()),
+        /^[A-Za-zÀ-ÖØ-öø-ÿŒœŸ]+(?:['’\-][A-Za-zÀ-ÖØ-öø-ÿŒœŸ]+)*$/.test(value.trim()),
         "В списке есть недопустимое слово. Используйте латинские буквы, дефис или апостроф.");
       unique.add(value.trim().toLowerCase());
       check(unique.size <= MAX_WORDS, "Список может содержать до 200 разных слов.");

@@ -13,12 +13,13 @@ import uuid
 from dataclasses import dataclass, field
 
 from scripts.v2.table_extract import extract_tables
+from scripts.v2.lexeme import WORD as _TOKEN
+from . import history
 from . import followups as edits
 from .builders._common import PlanStep, QueryPlan
 from .entities import AUTHOR_ALIASES, Entities
 from .plan import build
 
-_TOKEN = re.compile(r"[a-z]+(?:['’\-][a-z]+)*", re.ASCII)
 _EDITABLE = {"author_vocab", "author_top_words", "book_vocab", "word_contexts",
              "learning_books", "top_authors_books", "book_recommendation"}
 _STRING_FIELDS = {
@@ -43,7 +44,7 @@ def _require(condition):
 
 def _word_list(values: list) -> list[str]:
     _require(isinstance(values, list) and len(values) <= 200)
-    _require(all(isinstance(w, str) and len(w) <= 100 and _TOKEN.fullmatch(w) for w in values))
+    _require(all(isinstance(w, str) and len(w) <= 100 and w == w.lower() and _TOKEN.fullmatch(w) for w in values))
     _require(len(set(values)) == len(values))
     return values
 
@@ -57,12 +58,22 @@ def _read_scope(scope: dict) -> tuple[str, Entities] | None:
     label = fields.pop("intent", "")
     _require(isinstance(label, str) and label in _EDITABLE | {"word_timeline"})
     entity = Entities()
+    name = fields.pop("author_name", None)
+    if name is not None:
+        _require(isinstance(name, str) and re.fullmatch(r"[\wÀ-ÿ ,’'-]{1,100}", name)
+                 and "author_label" in fields)
     for k, v in fields.items():
         if k in _STRING_FIELDS:
             _require(isinstance(v, str) and len(v) <= 200 and re.fullmatch(_STRING_FIELDS[k], v))
         elif k == "author_label":
             _require(isinstance(v, str) and v in AUTHOR_ALIASES)
             entity.author_regex = AUTHOR_ALIASES[v]
+            if name:
+                # When the resolver narrowed a surname, keep the exact
+                # literal prefix. Never accept a regex supplied on the wire.
+                _require(entity.author_regex.endswith(",") and
+                         name.startswith(entity.author_regex.removeprefix("^") + " "))
+                entity.author_regex = "^" + name
         elif k == "pos_filter":
             _require(isinstance(v, list) and 1 <= len(v) <= 8 and all(
                 isinstance(tag, str) and re.fullmatch(r"[A-Z]{2,8}", tag) for tag in v))
@@ -72,6 +83,10 @@ def _read_scope(scope: dict) -> tuple[str, Entities] | None:
             _require(type(v) is int and 1 <= v <= 200)
         elif k == "exclude_archaic":
             _require(type(v) is bool)
+        elif k == "strict_names":
+            _require(type(v) is bool)
+            entity.raw_misc["_propn_strict"] = v
+            continue
         elif k == "ngram":
             _require(type(v) is int and 1 <= v <= 3)
             entity.raw_misc["raw_text"] = ("", "", "bigram", "trigram")[v]
@@ -98,13 +113,15 @@ def _scope(plan: QueryPlan) -> dict:
     scope = {"intent": label}
     if e.author_regex and not e.book_id:
         if AUTHOR_ALIASES.get(e.author_label) != e.author_regex:
-            return {}
+            scope["author_name"] = e.author_regex.removeprefix("^")
         scope["author_label"] = e.author_label
     for k in (*_STRING_FIELDS, "pos_filter", "top_n", "year_from", "year_to", "exclude_archaic"):
         if k == "word" and label != "word_contexts":
             continue
         if v := getattr(e, k):
             scope[k] = v
+    if e.raw_misc.get("_propn_strict"):
+        scope["strict_names"] = True
     if label == "author_top_words" and plan.steps:
         scope["ngram"] = plan.steps[-1].args.get("n", 1)
     try:
@@ -241,11 +258,35 @@ class Turn:
                               "basis": self.params.get("basis", "auto"), "year_from": a, "year_to": b})])
             from scripts.v2.research_tools import plan_action
             return plan_action(question, self.action, words, self.params)
+        if words and history._is_export_followup(question):
+            self.action = "export"
+            e = edits.extract(question)
+            e.raw_misc.update(_prior_words=words, _prior_words_total=len(words))
+            return build("export_word_list", e)
+        if words and history._is_define_followup(question):
+            if len(words) > 10:
+                return edits._clarify(question, "Выберите до 10 слов для подробных определений.",
+                                      "Select up to 10 words for detailed definitions.")
+            self.action = "define"
+            e = Entities(raw_misc={"raw_text": question, "_prior_words": words,
+                                   "_prior_words_total": len(words)})
+            return build("translate_word_list", e)
+        scope = _read_scope(source.get("scope", {}))
+        if scope:
+            label, e = scope
+            if history._is_propn_removal(question) and label == "author_vocab":
+                self.action = "edit"
+                e.raw_misc["_propn_strict"] = True
+                return build(label, e)
+            if history.is_expansion_followup(question) and label != "word_contexts":
+                self.action = "edit"
+                e.top_n = max(30, e.top_n or 0)
+                return build(label, e)
         if change := edits._change(question):
             if change[0] == "unknown":
                 return edits._clarify(question, "Уточните название книги или номер издания PG.",
                                       "Please identify the book by title or PG edition ID.")
-            if scope := _read_scope(source.get("scope", {})):
+            if scope:
                 label, e = scope
                 if new := edits._apply(label, e, *change):
                     self.action = "edit"
@@ -261,6 +302,8 @@ class Turn:
             return {"version": 1, "result": None, "keep": True}
         tables = [table for r in results if r.ok for table in extract_tables(r.tool, r.data)]
         words = _table_words(tables)
+        if self.action in ("define", "export"):
+            words = list(plan.entities.raw_misc["_prior_words"])
         scope = _scope(plan)
         if not words and not scope and not tables:
             return {"version": 1, "result": None}

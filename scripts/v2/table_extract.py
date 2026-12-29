@@ -164,7 +164,31 @@ def _timeline_extract(tool: str, data: Any) -> list[dict]:
     return [table] if table else []
 
 
+def _affinity_extract(tool: str, data: Any) -> list[dict]:
+    # Legacy "words" is an alias for "top", not a second lexical series.
+    if isinstance(data, dict) and data.get("top") and data.get("top") == data.get("words"):
+        data = {k: v for k, v in data.items() if k != "words"}
+    return _generic_extract(tool, data)
+
+
+def _research_extract(tool: str, data: Any) -> list[dict]:
+    if not isinstance(data, dict) or "left" not in data or "right" not in data:
+        return _generic_extract(tool, data)
+    # Preserve sample sizes and names in data-only mode and in Excel too.
+    source = {}
+    for key, suffix in (("left", "a"), ("right", "b")):
+        side = data[key]
+        source["source_" + suffix] = side.get("author", "SPGC")
+        for field in ("books", "matched", "tokens"):
+            source[field + "_" + suffix] = side.get(field)
+    return _generic_extract(tool, [{"word": r["word"], **r, **source,
+                                    "limited_coverage": data["partial"]} for r in data["rows"]])
+
+
 TABLE_EXTRACTORS: dict[str, Callable[[str, Any], list[dict]]] = {
+    "affinity_by_author": _affinity_extract,
+    "affinity_by_book": _affinity_extract,
+    "research_word_set": _research_extract,
     "word_freq_timelines": _timeline_extract,
 }
 
