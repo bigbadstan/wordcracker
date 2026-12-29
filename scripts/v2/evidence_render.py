@@ -664,6 +664,84 @@ def _temporal(plan: QueryPlan, result: ToolResult, ru: bool) -> str | None:
     return None
 
 
+def _word_card(plan, results, token, unavailable, ru):
+    """B114. Bind each facet to the requested word and its own source."""
+    word = plan.entities.word
+
+    def facet(i, field):
+        if i >= len(results):
+            return {}
+        r = results[i]
+        if (not r.ok or not isinstance(r.data, dict) or r.data.get("error")
+                or r.data_validity == DataValidity.BROKEN
+                or any(not isinstance(v, str) or v.casefold() != word.casefold()
+                       for v in (plan.steps[i].args.get(field), r.query.get(field), r.data.get(field)))):
+            return {}
+        return r.data
+
+    search, annotation, origin = facet(0, "query"), facet(1, "word"), facet(2, "word")
+    matches = search.get("matches")
+    examples = []
+    seen = set()
+    for row in matches if isinstance(matches, list) else []:
+        if not isinstance(row, dict) or row.get("language_unverified"):
+            continue
+        snippet = row.get("snippet")
+        if not isinstance(snippet, str) or snippet in seen or not (hit := token.search(snippet)):
+            continue
+        seen.add(snippet)
+        # A semantic result may be an entire passage. Keep a literal excerpt.
+        excerpt = snippet[max(0, hit.start() - 140):hit.end() + 140]
+        title = row.get("title")
+        if not isinstance(title, str) or not title.strip():
+            title = row.get("pg_id")
+        source = f"\n\n*{_label(title)}*" if isinstance(title, str) and title.strip() else ""
+        examples.append("> " + _label(excerpt) + source)
+        if len(examples) == 3:
+            break
+
+    chain = origin.get("family_chain")
+    families = ([v for v in chain if isinstance(v, str) and re.fullmatch(r"[a-zA-Z_-]+", v)]
+                if isinstance(chain, list) else [])
+    primary = origin.get("primary_family")
+    if isinstance(primary, str) and re.fullmatch(r"[a-zA-Z_-]+", primary) and primary not in families:
+        families.append(primary)
+    if not examples and not families:
+        return unavailable
+
+    def field(*keys):
+        for key in keys:
+            v = annotation.get(key)
+            if isinstance(v, str) and safe_str(v, default=""):
+                return _label(v)
+        return ""
+
+    missing = "не указано" if ru else "not provided"
+    parts = [f"### {_label(word)}"]
+    if annotation.get("propn_gate") or annotation.get("proper_noun"):
+        parts.append("имя собственное (вероятно топоним/персонаж)" if ru else
+                     "Proper name (likely a place or character).")
+    else:
+        translation = field("translation_ru", "translation")
+        caveat = (" (перевод сгенерирован моделью, не словарём)" if ru else
+                  " (model-generated translation, not a dictionary entry)")
+        parts.append(("Перевод — " if ru else "Russian translation — ") +
+                     (translation + caveat if translation else missing))
+        parts.append(("Определение на английском — " if ru else "Definition — ") +
+                     (field("definition_en", "definition") or missing))
+        pos = "Часть речи" if ru else "Part of speech"
+        parts.append(f"IPA — {field('ipa') or missing} · {pos} — {field('pos', 'pos_tag') or missing}")
+    if examples:
+        parts.extend(["**Примеры из корпуса**" if ru else "**Corpus examples**", *examples])
+    if families:
+        parts.append(("Этимология — " if ru else "Etymology — ") +
+                     ", ".join(_label(v.replace("_", " ")) for v in families))
+    else:
+        parts.append("Этимологии этого слова в данных корпуса нет" if ru else
+                     "No etymology is available in the corpus for this word.")
+    return "\n\n".join(parts)
+
+
 def _word_meaning(plan: QueryPlan, results: list[ToolResult], ru: bool) -> str | None:
     word = plan.entities.word
     if not word:
@@ -691,11 +769,11 @@ def _word_meaning(plan: QueryPlan, results: list[ToolResult], ru: bool) -> str |
         # A semantic neighbour alone is no proof the requested word exists,
         # even if the budget expired before the optional etymology lookup.
         search = results[0]
-        matches = (search.data or {}).get("matches", []) if search.ok else []
-        if len(results) == 3 and results[2].ok and (results[2].data or {}).get("family_chain"):
-            return None
-        if not any(token.search(str(m.get("snippet") or "")) for m in matches if isinstance(m, dict)):
-            return unavailable
+        if not search.query and isinstance(search.data, dict) and any(
+                isinstance(m, dict) and token.search(str(m.get("snippet") or ""))
+                for m in search.data.get("matches") or []):
+            return None  # Unscoped legacy search does not carry a verifiable word card.
+        return _word_card(plan, results, token, unavailable, ru)
     return None
 
 

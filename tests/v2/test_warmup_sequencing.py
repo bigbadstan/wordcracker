@@ -209,7 +209,7 @@ class WarmupDoesModelOnlyTouches(unittest.TestCase):
         self.warm_calls = []
         self._orig_warm = None
         try:
-            import rag_tools as rt
+            from scripts import rag_tools as rt
             self._rt = rt
             self._orig_chroma = rt._get_chroma_collection_with_embedder
             rt._get_chroma_collection_with_embedder = lambda: (_ for _ in ()).throw(
