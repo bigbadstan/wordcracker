@@ -681,6 +681,50 @@ def warm_period_tokens(year_from: int | None = None,
     return sum(_read_one(pg) for pg in book_ids)
 
 
+def _scan_unigrams(book_ids: list[str]) -> tuple[Counter, int, int]:
+    """Aggregate raw lines in C. Normalize/filter each distinct token once.
+
+    CR, LF and CRLF are exactly the universal newline boundaries in the
+    original UTF-8 text stream. Splitting CRLF twice adds only an empty
+    token, which is discarded. Avoid splitlines() on Unicode text, since
+    it also splits inside a token at e.g. U+2028. Input order is retained
+    through both counters, preserving most_common tie breaking.
+    """
+    def _read(pg: str) -> bytes | None:
+        path = _tokens_path(pg)
+        if not path.exists():
+            return None
+        with open(path, "rb") as fh:
+            return fh.read()
+
+    raw_counts = Counter()
+    used = 0
+
+    def _consume(raw: bytes | None) -> None:
+        nonlocal used
+        if raw is not None:
+            used += 1  # including an empty, but present, file
+            raw_counts.update(raw.replace(b"\r", b"\n").split(b"\n"))
+
+    if len(book_ids) > 16:
+        from concurrent.futures import ThreadPoolExecutor
+        # Bound queued raw data even when decoding is slower than the disk.
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for offset in range(0, len(book_ids), 16):
+                for raw in pool.map(_read, book_ids[offset:offset + 16]):
+                    _consume(raw)
+    else:
+        for pg in book_ids:
+            _consume(_read(pg))
+
+    counter = Counter()
+    for line, count in raw_counts.items():
+        word = line.decode("utf-8").strip().lower()
+        if word not in STOPWORDS and _is_clean_token(word):
+            counter[word] += count
+    return counter, used, sum(counter.values())
+
+
 def top_ngrams_by_author(author_regex: str, n: int = 2, top: int = 20,
                          pos_filter: list[str] | None = None,
                          year_from: int | None = None,
@@ -750,14 +794,11 @@ def top_ngrams_by_author(author_regex: str, n: int = 2, top: int = 20,
             with open(f, encoding="utf-8") as fh:
                 toks = [t.strip().lower() for t in fh if t.strip()]
             if len(toks) >= n:
-                if n == 1:
-                    grams = (t for t in toks)
-                elif n == 2:
+                if n == 2:
                     grams = zip(toks, toks[1:])
                 else:
                     grams = zip(toks, toks[1:], toks[2:])
-                for g in grams:
-                    pieces = (g,) if n == 1 else g
+                for pieces in grams:
                     if not all(_is_clean_token(p) for p in pieces):
                         continue
                     if all(p in STOPWORDS for p in pieces):
@@ -778,7 +819,9 @@ def top_ngrams_by_author(author_regex: str, n: int = 2, top: int = 20,
             counter.update(local)
             total_ngrams += local_total
 
-        if len(book_ids) > 16:
+        if n == 1:
+            counter, used, total_ngrams = _scan_unigrams(book_ids)
+        elif len(book_ids) > 16:
             from concurrent.futures import ThreadPoolExecutor
             with ThreadPoolExecutor(max_workers=8) as ex:
                 # .map preserves input order → deterministic merge.

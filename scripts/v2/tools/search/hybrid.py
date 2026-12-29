@@ -139,7 +139,7 @@ def hybrid_search(query: str, k: int = 12, per_retriever: int = 50,
     if not lex.ok:
         warnings.append(ToolWarning(
             code="lexical_failed",
-            message=f"lexical_search: {lex.error.message if lex.error else 'unknown'}",
+            message="Поиск по точному совпадению недоступен.",
         ))
         lex_matches: list[dict] = []
     else:
@@ -158,7 +158,7 @@ def hybrid_search(query: str, k: int = 12, per_retriever: int = 50,
     if not sem.ok:
         warnings.append(ToolWarning(
             code="semantic_failed",
-            message=f"semantic_search: {sem.error.message if sem.error else 'unknown'}",
+            message="Семантический поиск недоступен.",
         ))
         sem_matches: list[dict] = []
     else:
@@ -272,45 +272,26 @@ def hybrid_search(query: str, k: int = 12, per_retriever: int = 50,
     # via _meta_lookup helper (same v1 metadata cache used for titles).
     lang_dropped = 0
     if lang:
-        # E22 (2026-05-22) — twin of E21 _title_lookup fix. Old computation
-        #   want = lang.lower().strip().split("-")[0][:3]
-        # also truncated to 3 chars: for entity-extracted lang_hint
-        # "english" (from «английская литература»), want became "eng"
-        # — but `_title_lookup` (post-E21) stores book_lang as "en".
-        # «"eng" in "en"» is False → drop all matches → empty answer.
-        # Stan prod 2026-05-22: «примеры использования слова "ajar" в
-        # английской литературе» still failed after E21 because E21
-        # only fixed the BOOK side; the QUERY side still ate the 3-char
-        # truncation. Use the same robust extraction: try a 2-3 letter
-        # ISO-639 token first; fall back to a 2-char slice for full
-        # names («english» → «en», «russian» → «ru»).
-        import re as _re_q
-        _raw_lang = str(lang).lower().strip()
-        _m_iso = _re_q.match(r"^([a-z]{2,3})\b", _raw_lang)
-        if _m_iso:
-            want = _m_iso.group(1)
-        else:
-            want = _raw_lang[:2]
-        filtered: list[dict] = []
+        from scripts.lang_norm import lang_codes
+        raw = str(lang).lower().strip()
+        wanted = lang_codes(raw) or lang_codes(raw[:2])
+        confirmed, unknown = [], []
         for m in out_matches:
-            meta = _meta_lookup(m["pg_id"])
-            book_lang = (meta.get("language") or "").lower().strip()
-            # E20 (2026-05-22) — PG metadata stores `language` as a
-            # stringified Python list, e.g. "['en']" / "['en', 'fr']" /
-            # "['fr']", NOT plain "en". Old equality check
-            # (`book_lang == want`) was therefore always False — every
-            # match got dropped, giving the false «не встретилось в
-            # корпус» for ALL English-lit queries that supplied
-            # lang_hint. Substring containment handles both raw "en"
-            # and stringified-list shapes; bracketed multi-lang lists
-            # match when the wanted code is one of the entries.
-            # Books with no language metadata are kept (better than
-            # over-aggressive filter).
-            if not book_lang or want in book_lang:
-                filtered.append(m)
+            language = _meta_lookup(m["pg_id"]).get("language")
+            if not language:
+                # Legacy clients expect unknowns to remain discoverable.
+                # Never present them as confirmed or displace a known match.
+                unknown.append(dict(m, language_unverified=True))
+            elif wanted & lang_codes(str(language).replace(" ", ",")):
+                confirmed.append(m)
             else:
                 lang_dropped += 1
-        out_matches = filtered
+        out_matches = confirmed + unknown
+        if unknown and len(confirmed) < pool_size:
+            warnings.append(ToolWarning(
+                code="language_unverified",
+                message="У части книг отсутствуют сведения о языке.",
+            ))
     if lang_dropped:
         warnings.append(ToolWarning(
             code="lang_filtered",
@@ -344,15 +325,15 @@ def hybrid_search(query: str, k: int = 12, per_retriever: int = 50,
                     rerank_scores = {item.id: item.score for item in rr}
                     out_matches = [m for m in out_matches if m["pg_id"] in rerank_scores]
                     out_matches.sort(
-                        key=lambda m: rerank_scores.get(m["pg_id"], -1e9),
-                        reverse=True,
+                        key=lambda m: (bool(m.get("language_unverified")),
+                                       -rerank_scores[m["pg_id"]]),
                     )
                     for m in out_matches:
                         m["rerank_score"] = round(rerank_scores.get(m["pg_id"], 0.0), 6)
                     rerank_applied = rerank_with
-        except Exception as e:
+        except Exception:
             warnings.append(ToolWarning(
-                code="rerank_failed", message=f"{rerank_with}: {e}",
+                code="rerank_failed", message="Повторное ранжирование недоступно.",
             ))
 
     # After optional rerank, trim down to user-requested k.

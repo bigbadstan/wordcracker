@@ -403,7 +403,7 @@ def _collect_render_instructions(results: list[ToolResult]) -> list[str]:
     years), and cosine=0 cases land on the user with the right caveat."""
     notes: list[str] = []
     for r in results:
-        if not isinstance(r.data, dict):
+        if not r.ok or not isinstance(r.data, dict):
             continue
         note = r.data.get("_render_note")
         if isinstance(note, str) and note.strip():
@@ -785,21 +785,7 @@ def _llm_render(question: str, plan: plan_mod.QueryPlan,
         "user_upload_ids":        upload_sample,
         "copyright_book_via_upload": is_copyright_upload,
         "copyright_book_title":      copyright_title,
-        "tool_results": [
-            {
-                "tool": r.tool,
-                "query": r.query,
-                "data": r.data,
-                "warnings": [{"code": w.code, "message": w.message}
-                             for w in r.warnings],
-                "coverage": {"books_matched": r.coverage.books_matched,
-                             "books_total": r.coverage.books_total},
-                "ok": r.ok,
-                "error": ({"type": r.error.type, "message": r.error.message}
-                          if r.error else None),
-            }
-            for r in results
-        ],
+        "tool_results": [_prompt_record(r) for r in results],
     }
 
     # W-3 (2026-05-23) — strip all-empty columns from tool_results before
@@ -1063,6 +1049,22 @@ def _public_tool_summary(result: ToolResult) -> str:
     }.get(result.error.type if result.error else None, "Не удалось получить данные.")
 
 
+def _prompt_record(r: ToolResult) -> dict:
+    """The renderer and reviewer get only public evidence and safe failures."""
+    if not r.ok:
+        skipped = any(w.code == "inject_shortfall" for w in r.warnings)
+        code = "inject_shortfall" if skipped else (r.error.type if r.error else "internal")
+        message = "Нет строки для этого шага." if skipped else _public_tool_summary(r)
+        return {"tool": r.tool, "ok": False, "query": r.query, "data": None,
+                "error": {"type": code, "message": message},
+                "warnings": [{"code": code, "message": message}]}
+    return {"tool": r.tool, "ok": True, "query": r.query, "data": r.data,
+            "coverage": {"books_matched": r.coverage.books_matched,
+                         "books_total": r.coverage.books_total},
+            "warnings": [{"code": w.code, "message": w.message} for w in r.warnings],
+            "error": None}
+
+
 def _dispatch_render(
     question: str,
     plan: plan_mod.QueryPlan,
@@ -1126,11 +1128,8 @@ def _review_render(answer, results, intent, host, render_meta):
                 critic_mod.ClaimedVsShownReport([], []))
 
     records = [
-        {"tool": r.tool, "ok": r.ok, "data": r.data, "query": r.query,
-         "coverage": {"books_matched": r.coverage.books_matched,
-                      "books_total": r.coverage.books_total},
-         "warnings": [{"code": w.code, "message": w.message} for w in r.warnings],
-         "_view_filter_values": _harvest_view_filter_values(r.view)}
+        {**_prompt_record(r),
+         "_view_filter_values": _harvest_view_filter_values(r.view) if r.ok else {}}
         for r in results
     ]
     answer = sanitizer_mod.strip_service_lines(answer)
@@ -1176,7 +1175,7 @@ def ask(
 ) -> dict:
     """Run the planner pipeline. Returns a v1-compatible dict.
 
-    {"answer", "tool_calls", "iterations", "model", "elapsed_sec", "intent"}
+    {"answer", "tool_calls", "iterations", "model", "elapsed_sec", "intent", "stop_reason"}
     """
     t0 = time.perf_counter()
     # v5 Phase 5 — optional envelope (trace + budget). None when flag off.
@@ -1193,6 +1192,7 @@ def ask(
         if prev:
             return {
                 "answer": prev,
+                "stop_reason": "complete",
                 "tool_calls": [],
                 "iterations": 0,
                 "model": model,
@@ -1204,6 +1204,7 @@ def ask(
         # No prior — fall through to clarify
         return {
             "answer": "Пока нечего повторить — задай свой первый вопрос.",
+            "stop_reason": "complete",
             "tool_calls": [],
             "iterations": 0,
             "model": model,
@@ -1497,6 +1498,7 @@ def ask(
         })
         return {
             "answer": clarify_answer,
+            "stop_reason": "complete",
             "tool_calls": [],
             "iterations": 0,
             "model": model,
@@ -1531,6 +1533,7 @@ def ask(
         })
         return {
             "answer": plan.out_of_scope_reason,
+            "stop_reason": "complete",
             "tool_calls": [],
             "iterations": 0,
             "model": model,
@@ -1576,6 +1579,17 @@ def ask(
         answer, rr.results, intent.label, ollama_host, render_meta)
 
     executed = _executed_results(rr.results)
+    # Preserve useful partial answers. Only failed required calls, a budget
+    # stop or an interrupted renderer make the response incomplete. A clean
+    # empty search is a valid result even when it uses the no-data template.
+    stop_reason = "complete"
+    if rr.budget_exceeded:
+        stop_reason = "max_iterations"
+    elif (render_meta.get("fallback_reason") not in (None, "tools_returned_no_data")
+          or any(ev.kind == "step_done" and not ev.optional
+                 and ev.result is not None and not ev.result.ok for ev in rr.events)
+          or not answer.strip()):
+        stop_reason = "tool_error"
     tool_calls = [
         {"name": r.tool, "args": r.query,
          "result_summary": _public_tool_summary(r),
@@ -1641,6 +1655,7 @@ def ask(
     })
     return {
         "answer": answer,
+        "stop_reason": stop_reason,
         "tool_calls": tool_calls,
         "iterations": len(executed),
         "critic": {

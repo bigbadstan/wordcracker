@@ -41,7 +41,7 @@ except ImportError:  # bare script invocation
 TOOLS_SPEC    = _BASE_TOOLS_SPEC + LEARNING_TOOLS_SPEC
 TOOL_DISPATCH = {**_BASE_DISPATCH, **LEARNING_TOOL_DISPATCH}
 
-DEFAULT_MODEL          = "qwen3:14b"
+DEFAULT_MODEL          = os.environ.get("WC_LLM_MODEL", "qwen3:14b")
 DEFAULT_OLLAMA_HOST    = os.environ.get("OLLAMA_HOST", "http://ollama:11434")
 DEFAULT_MAX_ITER       = 5
 DEFAULT_TEMPERATURE    = 0.3

@@ -1397,7 +1397,7 @@ def _warmup():
         t = _time.perf_counter()
         _model = _os.environ.get("WC_LLM_MODEL", "qwen3:14b")
         _host = _os.environ.get("OLLAMA_HOST", "http://ollama:11434")
-        # 1-token generate: loads the runner into VRAM (keep_alive=-1) at the
+        # A short generate loads the runner into VRAM (keep_alive=-1) at the
         # num_ctx enrich/renderer use, computing no enrichment. Mirrors the
         # enrich call's options so the shared wordcracker:v2 runner isn't
         # rebuilt on a ctx flip when the first real enrich arrives (S-P2).
@@ -1410,10 +1410,14 @@ def _warmup():
             "think": False,
         }, timeout=60)
         _wresp.raise_for_status()
+        from scripts.v2.llm_response import final_text, response_body
+        completion = response_body(_wresp)
+        if not final_text(completion, generate=True):
+            raise ValueError("incomplete warmup response")
         try:
             from scripts.v2.observability import log_llm_latency
             log_llm_latency("warmup", _model, get_model_ctx(_model),
-                            _wresp.json())
+                            completion)
         except Exception:
             pass
         print(f"[chat] ollama {_model} warmed in {_time.perf_counter()-t:.1f}s "

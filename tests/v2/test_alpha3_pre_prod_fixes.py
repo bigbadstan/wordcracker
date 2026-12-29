@@ -533,8 +533,8 @@ class CacheKey_WrapperVersionInvalidation(unittest.TestCase):
         # RRF now keeps the winning chunk and filters before taking top k.
         self.assertEqual(REGISTRY["hybrid_search"].wrapper_version,
                           "v7-rrf-scope")
-        # B100 title enrichment in lexical_search
-        self.assertEqual(REGISTRY["lexical_search"].wrapper_version, "v2-titles")
+        # Changing the topic snippet algorithm invalidates prior matches.
+        self.assertEqual(REGISTRY["lexical_search"].wrapper_version, "v3-topic-snippets")
         # W-14 follow-up (Phase 5 P2, 2026-05-24) — META blocklist
         # moved pre-truncate. Cached results from v4 could carry a META-
         # only topN when v1 ranked META above fiction (the Дракула case);

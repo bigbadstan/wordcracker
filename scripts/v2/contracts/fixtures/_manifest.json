@@ -191,7 +191,7 @@
       "path": "v2/contracts/fixtures/scripts.rag_tools.top_ngrams_by_author.json",
       "size_bytes": 1361,
       "status": "ok",
-      "v1_fingerprint": "2c2b5a846e11",
+      "v1_fingerprint": "4234b41f5e69",
       "v1_qualname": "scripts.rag_tools.top_ngrams_by_author"
     },
     {
