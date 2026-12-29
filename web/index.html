@@ -3,9 +3,16 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="stylesheet" href="/account.css" />
+    <link rel="stylesheet" href="/research.css" />
     <title>wordcracker</title>
   </head>
-  <body>
+  <body class="wc-pending">
+    <div id="wc-gate" role="status">Открываю блокнот…</div>
+    <div id="wc-account"></div>
+    <script src="/notebook.js"></script>
+    <script src="/research.js"></script>
+    <script src="/account.js"></script>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

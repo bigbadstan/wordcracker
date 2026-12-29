@@ -51,6 +51,7 @@ rich
 
 # HTTP (Ollama calls — see scripts/rag_query.py:176)
 requests
+google-auth==2.63.7
 
 # Web API — S6 wordcracker-api service (docs/webapp.md, decisions D17)
 fastapi>=0.135           # встроенный fastapi.sse (EventSourceResponse)

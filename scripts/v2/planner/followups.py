@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 from dataclasses import replace
 
+from scripts.v2.lexeme import WORD as _LEXEME
 from .builders._common import PlanStep, QueryPlan
 from .entities import KNOWN_BOOKS, Entities, extract
 from .history import is_repeat_request
@@ -108,7 +109,7 @@ _PREFIX = re.compile(r"^(?:(?:а|нет|теперь|покажи|только|a
 _COUNT = re.compile(r"(?:(?:первые|топ|top|first)[ -]*)?([1-9]\d?)(?:\s+(примера?|примеров|examples?))?", re.I)
 _POS = re.compile(r"прилагательные|существительные|глаголы|наречия|adjectives|nouns|verbs|adverbs", re.I)
 _BOOK = re.compile(r"(?:во?|in)\s+(?:(?:книге|романе|the book)\s+)?(.+)", re.I)
-_WORD = re.compile(r"(?:слово |word )?([a-zA-Z][a-zA-Z'-]{0,49})(?: в той же книге| in the same book)?")
+_WORD = re.compile(rf"(?:слово |word )?({_LEXEME.pattern})(?: в той же книге| in the same book)?")
 _READING = re.compile(
     r"(?:(?:для|for) )?[abc][12]|\w+ских(?: авторов)?|[a-z]+ authors|"
     r"(?:без архаизмов|without archaic words)", re.I)
@@ -138,7 +139,7 @@ def _change(q: str):
         if e.author_regex and not e.multi_author_regex:
             return "author", e
     if simple.startswith(("теперь ", "а теперь ", "now ", "слово ", "word ")):
-        if (m := _WORD.fullmatch(tail)) and m[1] not in {"again", "more", "please", "today"}:
+        if (m := _WORD.fullmatch(tail)) and len(m[1]) <= 50 and m[1] not in {"again", "more", "please", "today"}:
             return "word", m[1]
     return None
 
@@ -174,7 +175,7 @@ def _apply(label, e, kind, value):
     if kind == "book" and e.book_id and label in ("book_vocab", "author_top_words", "word_contexts"):
         return replace(e, book_id=value.book_id, book_title=value.book_title,
                        author_regex=None, author_label=None)
-    if kind == "author" and e.author_regex and label in ("author_vocab", "top_authors_books"):
+    if kind == "author" and e.author_regex and label in ("author_vocab", "top_authors_books", "book_recommendation", "author_top_words"):
         return replace(e, author_regex=value.author_regex, author_label=value.author_label,
                        author_clarify_candidates=value.author_clarify_candidates)
     if kind == "word" and label == "word_contexts":

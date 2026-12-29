@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 import math
-import re
 
 from scripts.v2._types import ToolResult
+from scripts.v2.lexeme import WORD
 from scripts.v2.tool_registry import tool
 
 _NAME = "word_usage_reference"
@@ -36,8 +36,7 @@ def _row(word: str, z: float) -> dict:
 def word_usage_reference(words: list[str]) -> ToolResult:
     query = {"words": words}
     if (not isinstance(words, list) or not 1 <= len(words) <= 50 or any(
-            not isinstance(w, str) or len(w) > 100 or not re.fullmatch(
-                r"[a-zA-Z]+(?:['’\-][a-zA-Z]+)*", w) for w in words)):
+            not isinstance(w, str) or len(w) > 100 or not WORD.fullmatch(w) for w in words)):
         return ToolResult.fail(_NAME, "invalid_args", "Expected 1–50 English words.", query=query)
     try:
         rows = [_row(w, _lookup(w.casefold())) for w in words]

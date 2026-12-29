@@ -1,0 +1,19 @@
+body.wc-pending > :not(#wc-gate) { display:none !important }
+#wc-gate { margin:auto; padding:2rem; }
+body .wc-login { box-sizing:border-box; width:min(94vw,28rem); margin:auto; padding:2rem;
+  border:1px solid #8196a944; background:#1e262e; color:#eef5fa; border-radius:18px;
+  font:16px/1.5 system-ui,sans-serif; }
+body:not(:has(#log)) .wc-login {margin:12vh auto}
+.wc-login h1 {font-size:1.6rem;margin:0.6rem 0}
+.wc-login small {color:#abc0cd}
+.wc-login > small:first-child {letter-spacing:.14em;color:#72e5cf}
+.wc-login [role=status] {font-size:.9rem}
+#wc-account:empty {display:none}
+#wc-account { display:flex; align-items:center; gap:.65rem; flex-wrap:wrap; font:13px system-ui,sans-serif;
+  padding:.45rem 1rem; border-bottom:1px solid #8196a933; }
+#wc-account strong {max-width:45vw; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+#wc-account span {opacity:.8; margin-left:auto}
+#wc-account button,.wc-login button { color:inherit; font:inherit; background:transparent;
+  border:1px solid #8196a977; border-radius:7px; padding:.3rem .65rem; cursor:pointer }
+#wc-account button:hover,.wc-login button:hover {background:#8196a91a}
+#wc-account button[hidden] {display:none}

@@ -270,7 +270,7 @@ def _is_export_followup(text: str) -> bool:
         return False
     # «выгрузи / export / save / dump / convert» + format token.
     if re.search(
-        r"\b(выгрузи|выгрузить|выгрузь|сохрани|конвертируй|дай(те)?|"
+        r"\b(выгрузи|выгрузить|выгрузь|экспортируй|экспортировать|сохрани|конвертируй|дай(те)?|"
         r"export|save|convert|dump|format)\b"
         r".{0,40}\b(anki|csv|json|markdown|\.md\b|tsv|"
         r"excel|spreadsheet|таблиц|obsidian|обсидиан|notion)",

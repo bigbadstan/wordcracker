@@ -83,6 +83,69 @@ test("abort permits immediate retry, stale response cannot replace it", async ()
   assert.equal(state().status, "done");
 });
 
+for (const failure of ["abort", "EOF", "tool_error"]) {
+  test(failure + " retries the original action, parameters and selected source", async t => {
+    const requests = [];
+    const first = {id:"first", words:["fog","rain"], scope:{}};
+    const other = {id:"other", words:["snow"], scope:{}};
+    let source = first;
+    t.after(() => { delete globalThis.WCAccount; });
+    globalThis.WCAccount = {authHeaders:()=>({}), check:resp=>resp, model:{
+      context:()=>({version:1, source, selected:[source.words[0]]}),
+      get:()=>({items:[first,other]}),
+    }};
+    let release;
+    globalThis.fetch = async (_, init) => {
+      requests.push(JSON.parse(init.body));
+      if (requests.length > 1) return new Response(done());
+      if (failure === "abort") return new Promise(resolve => { release = resolve; });
+      return new Response(failure === "EOF" ? draft : done({stop_reason:"tool_error"}));
+    };
+    const action = {action:"period",params:{year_from:1700,year_to:1800,basis:"pub_year"}};
+    const pending = state().send("По годам", action);
+    if (failure === "abort") {
+      state().abort();
+      release(new Response(done()));
+    }
+    await pending;
+    action.params.year_from = 1900;
+    source = other;
+    await state().send();
+    assert.deepEqual(requests[1],requests[0]);
+    assert.equal(state().history.length, 2);
+    assert.equal(state().retry,null);
+    await state().send();
+    assert.equal(requests[2].research.source.id,"other");
+    assert.equal(requests[2].research.action,undefined);
+  });
+}
+
+test("cleared source cannot be silently resubmitted, edits use the active context", async t => {
+  let source = {id:"first",words:["fog"],scope:{}};
+  t.after(() => { delete globalThis.WCAccount; });
+  globalThis.WCAccount = {authHeaders:()=>({}), check:resp=>resp, model:{
+    context:()=>({version:1, source, selected:[]}),
+    get:()=>({items:source ? [source] : []}),
+  }};
+  const requests = [];
+  globalThis.fetch = async (_, init) => {
+    requests.push(JSON.parse(init.body));
+    return new Response(draft);
+  };
+  await state().send("Частота", {action:"usage",params:{}});
+  source = null;
+  await state().send();
+  assert.equal(requests.length,1);
+  assert.match(state().error,/удалён/);
+  source = {id:"next",words:["fog"],scope:{}};
+  await state().send("Частота", {action:"usage",params:{}});
+  state().setQuestion("Другой вопрос");
+  assert.equal(state().retry,null);
+  await state().send();
+  assert.equal(requests[2].research.action,undefined);
+  assert.equal(requests[2].research.source.id,"next");
+});
+
 test("data_only allows empty final text and complete tables", async () => {
   const table = { tool: "test", columns: ["id"], rows: [["PG345"]] };
   globalThis.fetch = async () => new Response(done({ answer_md: "", data_only: true, tables: [table] }));

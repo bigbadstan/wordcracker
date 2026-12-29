@@ -307,7 +307,8 @@ def validate(plan: PlanSpec, *,
 
         # tool existence
         spec = registry.get(s.tool) if isinstance(registry, dict) else None
-        if spec is None:
+        # Notebook membership comes from an explicit selection, never a model-supplied DAG.
+        if spec is None or s.tool == "research_word_set":
             issues.append(ValidationIssue(
                 "error", "unknown_tool",
                 f"tool {s.tool!r} not in registry",

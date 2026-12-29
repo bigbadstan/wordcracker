@@ -26,6 +26,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # repo root for scripts.v2.*
+from scripts import accounts
 from scripts.chat_input import (
     MAX_HISTORY_TURNS, MAX_HISTORY_BYTES, MAX_QUESTION_CHARS,
     clean_text, clean_history,
@@ -98,6 +99,9 @@ PAGE = r"""<!doctype html>
 <html lang=ru>
 <head>
 <meta charset=utf-8>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="/account.css">
+<link rel="stylesheet" href="/research.css">
 <title>__ASSISTANT_NAME__ · wordcracker</title>
 <style>
   :root { color-scheme: dark; }
@@ -250,9 +254,28 @@ PAGE = r"""<!doctype html>
                             font-weight:600; padding:8px 20px;
                             border:0; border-radius:4px; cursor:pointer; }
   #onboarding-card button:hover { background:#7ee3c8; }
+  body {height:100dvh}
+  #log {min-height:0;overflow-wrap:anywhere}
+  .msg {overflow-x:auto}
+  /* Keep words and numeric values intact. Scroll wide tables inside the
+     message instead of breaking a count across several lines. */
+  .msg table {display:block; overflow-x:auto; max-width:100%; overflow-wrap:normal}
+  .msg :is(td, th) {font-variant-numeric:tabular-nums}
+  #q {min-width:0}
+  @media(max-width:740px) {
+    header {flex-wrap:wrap; gap:6px; padding:8px}
+    header h1 {font-size:14px}
+    header .meta, #stats-footer {display:none}
+    #log, #f {padding:8px}
+    .msg.assistant {padding:8px}
+    #onboarding-card {max-height:80dvh; overflow:auto}
+    #suggestions {max-height:28dvh; overflow:auto}
+  }
 </style>
 </head>
-<body>
+<body class=wc-pending>
+<div id=wc-gate role=status>Открываю блокнот…</div>
+<div id=wc-account></div>
 <div id=onboarding-overlay style="display:none;">
   <div id=onboarding-card>
     <h2>Привет, я Словоёб</h2>
@@ -277,6 +300,7 @@ PAGE = r"""<!doctype html>
           title="показать примеры запросов">💡 примеры</button>
   <button class=secondary type=button onclick="clearHistory()">clear</button>
 </header>
+<div id=research></div>
 <div id=log></div>
 <div id=suggestions></div>
 <div id=help-overlay>
@@ -304,7 +328,11 @@ PAGE = r"""<!doctype html>
 <script src="https://cdn.jsdelivr.net/npm/markdown-it@15.2.2/dist/browser/markdown-it.umd.min.js"
         integrity="sha384-K4ueYKd4VOZxiQUemn/SRdg25iLyQSuNqBWsLdFa9pA5w6zZWGJvQNhknS/LGSjZ"
         crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+<script src="/notebook.js"></script>
+<script src="/research.js"></script>
+<script src="/account.js"></script>
 <script>
+WCAccount.start("wc-chat-notebook-v1", (notebook, signedIn) => {
 const log = document.getElementById('log');
 const q   = document.getElementById('q');
 const send = document.getElementById('send');
@@ -316,20 +344,24 @@ function renderAnswer(element, text) {
   if (markdown) element.innerHTML = markdown.render(text);
   else element.textContent = text;
 }
+const workspace = WCResearch.mount(document.getElementById("research"), {
+  theme:"dark", model:notebook, render:renderAnswer,
+  send:(question, action, params) => submit(question, {...notebook.context(), action, params}),
+});
 const HKEY = 'wordcracker_chat_history_v1';
 // Keep a larger local transcript, but measure each wire request in UTF-8
 // bytes including the question and all JSON escapes. Drop whole old turns.
 const HIST_MAX_BYTES = 200 * 1024;
 const HIST_MAX_TURNS = 50;
 const REQUEST_LIMIT = 64 * 1024;
-function chatPayload(question, history) {
+function chatPayload(question, history, research) {
   const turns = history.slice(-HIST_MAX_TURNS).map(({role, content}) => ({role, content}));
-  let body = JSON.stringify({question, history: turns});
+  let body = JSON.stringify({question, history: turns, research});
   // clean_history uses JSON separators with spaces (+4 per turn).
   while (turns.length && (composerByteSize(body) > REQUEST_LIMIT ||
          composerByteSize(JSON.stringify(turns)) + 4 * turns.length > REQUEST_LIMIT)) {
     turns.splice(0, 2);
-    body = JSON.stringify({question, history: turns});
+    body = JSON.stringify({question, history: turns, research});
   }
   return body;
 }
@@ -337,7 +369,7 @@ function chatPayload(question, history) {
 // Reading shared storage on every send could inject another tab's turns.
 let transcript = [];
 try {
-  const saved = JSON.parse(localStorage.getItem(HKEY));
+  const saved = signedIn ? WCAccount.history() : JSON.parse(localStorage.getItem(HKEY));
   if (Array.isArray(saved)) {
     for (let i = 1; i < saved.length; i++) {
       const user = saved[i-1], reply = saved[i];
@@ -378,6 +410,7 @@ function saveHistory(h) {
     serialized = _serialize(clipped);
   }
   transcript = clipped;
+  if (signedIn) return;
   try {
     localStorage.setItem(HKEY, serialized);
   } catch (e) {
@@ -390,10 +423,11 @@ function saveHistory(h) {
   }
 }
 function clearHistory() {
-  if (confirm('Очистить историю?')) {
+  if (confirm('Очистить диалог и результаты? Именованные подборки сохранятся.')) {
     activeRequest?.abort();
     transcript = [];
-    writeSetting(HKEY, null);
+    if (!signedIn) writeSetting(HKEY, null);
+    notebook.clear();
     log.innerHTML = '';
     document.getElementById('suggestions').classList.remove('force-show');
     renderSuggestions();
@@ -456,7 +490,7 @@ function render(role, text, extras, partial = false) {
   log.scrollTop = log.scrollHeight;
 }
 
-function renderError(msg, retryText) {
+function renderError(msg, retryText, context, payload) {
   const div = document.createElement('div');
   div.className = 'msg error';
   const txt = document.createElement('div');
@@ -468,21 +502,32 @@ function renderError(msg, retryText) {
     retry.className = 'retry-scope';
     retry.type = 'button';
     retry.textContent = '↻ повторить';
-    retry.onclick = () => { submit(retryText); };
+    retry.onclick = () => {
+      if (context.source && !notebook.get().items.some(item => item.id === context.source.id)) {
+        txt.textContent = 'Исходный результат удалён. Выберите слова заново.';
+        retry.remove();
+        return;
+      }
+      submit(retryText, context, payload);
+    };
     div.appendChild(retry);
   }
   log.appendChild(div);
   log.scrollTop = log.scrollHeight;
 }
 
-async function submit(text) {
-  if (send.disabled) return;
+async function submit(text, context = notebook.context(), payload) {
+  if (send.disabled || WCAccount.signal.aborted) return;
   hideSuggestionsOnSubmit();
   const history = loadHistory();
+  // A retry replays the original branch, even after other successful turns.
+  // Append its new answer to the current transcript without rolling it back.
+  payload ??= chatPayload(text, history, context);
   history.push({role: 'user', content: text});
   render('user', text);
 
   send.disabled = true;
+  workspace.busy(true);
   send.textContent = '…';
   cancel.hidden = false;
   const request = new AbortController();
@@ -517,10 +562,11 @@ async function submit(text) {
   try {
     const r = await fetch('/api/chat/stream', {
       method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: chatPayload(text, history.slice(0, -1)),
+      headers: {'Content-Type': 'application/json', ...WCAccount.authHeaders()},
+      body: payload,
       signal: request.signal,
     });
+    WCAccount.check(r);
     if (!r.ok || !r.body) throw new Error('HTTP ' + r.status);
     reader = r.body.getReader();
     const decoder = new TextDecoder('utf-8', {fatal: true});
@@ -630,7 +676,7 @@ async function submit(text) {
 
     if (final?.stop_reason === 'max_iterations' && (typeof answerText !== 'string' || !answerText.trim())) {
       live.remove();
-      renderError('Достигнут лимит времени или шагов. Попробуйте сузить запрос.', text);
+      renderError('Достигнут лимит времени или шагов. Попробуйте сузить запрос.', text, context, payload);
       return;
     }
     if (!final || typeof answerText !== 'string' || !answerText.trim()) {
@@ -673,7 +719,8 @@ async function submit(text) {
         : criticInfo.status === 'checked' ? 'Ответ не подтверждён'
         : criticInfo.status === 'unavailable' ? 'Проверка недоступна'
         : criticInfo.status === 'inconclusive' ? 'Проверка не дала однозначного результата'
-        : exact ? 'Таблица из данных корпуса'
+        : criticInfo.source === 'estimate' ? 'Оценка модели'
+        : exact ? (intentLabel === 'word_usage_reference' || intentLabel === 'research_common' ? 'Оценка wordfreq' : 'Таблица из данных корпуса')
         : 'Без дополнительной проверки';
       badges.appendChild(b);
     }
@@ -706,7 +753,8 @@ async function submit(text) {
         try {
           const r = await fetch('/api/flag_bad_answer', {
             method: 'POST',
-            headers: {'Content-Type': 'application/json'},
+            signal: WCAccount.signal,
+            headers: {'Content-Type': 'application/json', ...WCAccount.authHeaders()},
             body: JSON.stringify({
               question: text,
               answer: answerText,
@@ -717,9 +765,10 @@ async function submit(text) {
               render_meta: final ? (final.render_meta || null) : null,
               critic_summary: criticInfo ? criticInfo.summary : null,
               user_note: note,
-              history: history.slice(-10),
+              history: [...JSON.parse(payload).history, {role:'user', content:text}].slice(-10),
             }),
           });
+          WCAccount.check(r);
           if (r.ok) {
             const body = await r.json().catch(() => ({}));
             flagBtn.textContent = '✓ записано (' + (body.id || 'ok') + ')';
@@ -776,11 +825,13 @@ async function submit(text) {
         live.appendChild(det);
       }
     }
+    if (request.signal.aborted || !live.isConnected) return;
     if (!streamError) {
+      if (!incomplete && final.research) notebook.commit(final.research, text, answerText);
       history.push({role: 'assistant', content: answerText, partial: incomplete});
       saveHistory(history);
     } else {
-      renderError('Ответ неполный и не добавлен в историю.', text);
+      renderError('Ответ неполный и не добавлен в историю.', text, context, payload);
     }
     log.scrollTop = log.scrollHeight;
     // v2.5: refresh the footer immediately so user sees the new
@@ -790,7 +841,7 @@ async function submit(text) {
     const visible = live.isConnected;
     live.remove();
     if (visible) renderError(timedOut ? 'Истекло время ожидания.'
-      : request.signal.aborted ? 'Запрос отменён.' : 'Ответ прерван.', text);
+      : request.signal.aborted ? 'Запрос отменён.' : 'Ответ прерван.', text, context, payload);
   } finally {
     clearInterval(timer);
     clearTimeout(timeout);
@@ -801,6 +852,7 @@ async function submit(text) {
     activeRequest = null;
     cancel.hidden = true;
     send.disabled = false;
+    if (!WCAccount.signal.aborted) workspace.busy(false);
     send.textContent = 'send';
     q.focus();
   }
@@ -904,7 +956,7 @@ function useExample(text) {
 // the last successful values.
 async function refreshStats() {
   try {
-    const r = await fetch('/api/stats', {cache: 'no-store'});
+    const r = await fetch('/api/stats', {cache: 'no-store', signal: WCAccount.signal});
     if (!r.ok) return;
     const s = await r.json();
     const total = s.total || 0;
@@ -927,7 +979,15 @@ async function refreshStats() {
   } catch (e) { /* silent */ }
 }
 refreshStats();
-setInterval(refreshStats, 10000);
+const statsTimer = setInterval(refreshStats, 10000);
+WCAccount.signal.addEventListener('abort', () => {
+  clearInterval(statsTimer);
+  activeRequest?.abort();
+  transcript = [];
+  q.value = '';
+  log.replaceChildren();
+  workspace.destroy();
+}, {once:true});
 
 // v2.5 onboarding: show first-visit splash. Suppress on returning users
 // (localStorage flag set on dismiss).
@@ -946,6 +1006,11 @@ for (const m of loadHistory()) {
   render(m.role, m.content, null, m.partial);
 }
 renderSuggestions();
+// The sign-in gate keeps the chat hidden during restore. Wait for the
+// first visible layout, when scrollHeight reflects the restored messages.
+if (transcript.length) requestAnimationFrame(() => {
+  if (log.isConnected) log.scrollTop = log.scrollHeight;
+});
 
 // v5 Phase 5 P8 — composer size cap. B-R14-17 closure: prevent oversized
 // inputs from poisoning localStorage history → next normal request 400'ing.
@@ -978,6 +1043,8 @@ q.addEventListener('keydown', e => {
     e.preventDefault();
     document.getElementById('f').requestSubmit();
   }
+});
+Object.assign(window, {clearHistory, toggleHints, useExample, dismissHelp, dismissOnboarding});
 });
 </script>
 </body>
@@ -1025,11 +1092,13 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args, **kwargs):
         return
 
-    def _send(self, code, body, ctype):
+    def _send(self, code, body, ctype, cookies=()):
         body_bytes = body if isinstance(body, bytes) else body.encode("utf-8")
         try:
             self.send_response(code)
             self.send_header("Content-Type", ctype)
+            for cookie in cookies:
+                self.send_header("Set-Cookie", cookie)
             self.send_header("Content-Length", str(len(body_bytes)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
@@ -1038,6 +1107,19 @@ class Handler(BaseHTTPRequestHandler):
             pass  # client closed the connection mid-response
 
     def do_GET(self):
+        asset = self.path.partition("?")[0]
+        if asset in ("/notebook.js", "/research.js", "/research.css", "/account.js", "/account.css"):
+            web = Path(__file__).resolve().parents[1] / "web"
+            file = web / "public" / asset[1:]
+            if not file.is_file():
+                file = web / "dist" / asset[1:]
+            if not file.is_file():
+                return self._send(404, "", "text/plain")
+            mime = "text/css" if asset.endswith(".css") else "text/javascript"
+            return self._send(200, file.read_bytes(), mime + "; charset=utf-8")
+        # Private moderation history must never become an account feature.
+        if accounts.enabled() and asset.startswith("/admin/"):
+            return self._send(404, "", "text/plain")
         if self.path == "/health":
             # ADR-B3 / D-SB3-2: /health is JSON, not plain "ok". Body
             # carries git_sha + build_time + version so
@@ -1168,7 +1250,8 @@ class Handler(BaseHTTPRequestHandler):
         def _producer():
             try:
                 for ev in ask_stream(question, history=history,
-                                     cancel_event=cancel_event):
+                                     cancel_event=cancel_event,
+                                     **({"research": payload["research"]} if "research" in payload else {})):
                     ev_q.put(ev)
             except Exception as e:
                 ev_q.put({"_producer_error": e})
@@ -1293,9 +1376,29 @@ class Handler(BaseHTTPRequestHandler):
         if len(question) > MAX_QUESTION_CHARS:
             return "", [], (f"question too long ({len(question)} > "
                             f"{MAX_QUESTION_CHARS} chars); split into smaller asks")
+        if "research" in payload:
+            from scripts.v2.planner.research import validate
+            try:
+                validate(payload["research"])
+            except ValueError:
+                return "", [], "invalid research context"
         return question, clean_history(payload.get("history")), None
 
     def do_POST(self):
+        if self.path.startswith("/api/account/"):
+            operation = self.path[len("/api/account/"):]
+            limit = accounts.MAX_STATE + 256 if operation == "notebook" else 24576
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                return self._send(400, "{}", "application/json")
+            if not 0 < length <= limit:
+                return self._send(413, "{}", "application/json")
+            status, data, cookies = accounts.handle(operation, self.headers, self.rfile.read(length))
+            return self._send(status, public_json(data), "application/json; charset=utf-8", cookies)
+        status = accounts.authorize(self.headers) if accounts.enabled() else 200
+        if status != 200:
+            return self._send(status, "{}", "application/json")
         # S-B8: reject real chat traffic until warmup completes. nginx
         # proxy_pass to :8890 has no health gating, so now that the socket
         # binds BEFORE warmup it would otherwise forward requests into a
@@ -1375,7 +1478,8 @@ class Handler(BaseHTTPRequestHandler):
         t0 = time.time()
         try:
             from scripts.api_loop import final_status, public_event
-            res = public_event(ask(question, history=history))
+            res = public_event(ask(question, history=history,
+                                   **({"research": payload["research"]} if "research" in payload else {})))
             res = {**res, **final_status(
                 res, failed=not isinstance(res.get("answer"), str) or not res["answer"].strip(),
                 optional_miss=any(t.get("ok") is False for t in res.get("tool_calls", [])))}
