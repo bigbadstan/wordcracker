@@ -25,7 +25,7 @@ _EDITABLE = {"author_vocab", "author_top_words", "book_vocab", "word_contexts",
 _STRING_FIELDS = {
     "book_id": r"PG[1-9]\d{0,8}",
     "book_title": r"[^\x00-\x1f<>]{1,200}",
-    "word": r"[a-zA-Z]+(?:['’\-][a-zA-Z]+)*",
+    "word": _TOKEN.pattern,
     "country": r"[A-Z]{2}",
     "cefr": r"[ABC][12]",
     "lang_hint": r"[a-z]{2,3}",

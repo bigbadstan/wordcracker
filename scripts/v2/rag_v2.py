@@ -1305,6 +1305,21 @@ class _Planned(NamedTuple):
     v4_planner_report: object
 
 
+def _dialogue_context(question, transcript, research):
+    if research is None:
+        return None, transcript
+    turn = Turn.read(research)
+    # Author disambiguation is a prompt, not a result. Bind a canonical
+    # answer only to the immediately preceding question/clarification.
+    # Never pass earlier turns or unrelated result text across branches.
+    pair = (transcript or [])[-2:]
+    if (turn.action == "query" and [row.get("role") for row in pair] == ["user", "assistant"]
+            and history_mod._is_canonical_author_reply_to_clarify(question, pair)
+            and question.strip(" .!?").casefold() in pair[-1]["content"].casefold()):
+        return turn, pair
+    return turn, []
+
+
 def _plan_turn(question, history, turn, _v5_env, cancel_event=None) -> _Planned:
     """The JSON, chat SSE and web SSE transports share one planning decision.
 
@@ -1596,11 +1611,7 @@ def ask(
             "via": "repeat-no-history",
         }
 
-    turn = Turn.read(research) if research is not None else None
-    # A selected branch is authoritative. Do not pass the unrelated tail
-    # of another branch to the planner, renderer or history backfill.
-    if turn is not None:
-        history = []
+    turn, history = _dialogue_context(question, history, research)
     (intent, entities, plan, dag, v4_followup_used, v4_followup_report,
      v4_planner_used, v4_planner_report) = _plan_turn(question, history, turn, _v5_env)
 
@@ -1864,11 +1875,7 @@ def ask_stream(
                "intent": "repeat", "stop_reason": "complete", "partial": False}
         return
 
-    turn = Turn.read(research) if research is not None else None
-    # A selected branch is authoritative. Do not pass the unrelated tail
-    # of another branch to the planner, renderer or history backfill.
-    if turn is not None:
-        history = []
+    turn, history = _dialogue_context(question, history, research)
     (intent, entities, plan, dag, v4_followup_used, v4_followup_report,
      v4_planner_used, v4_planner_report) = _plan_turn(question, history, turn, _v5_env, cancel_event)
 

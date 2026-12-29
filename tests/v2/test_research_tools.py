@@ -169,6 +169,25 @@ def test_refuse_competing_or_truncated_output(monkeypatch, body, reason):
     assert not result.ok and reply.closed
 
 
+@pytest.mark.parametrize("action,value", [("level", "A2"), ("translate", "яркий")])
+def test_explicit_null_retains_original_words_and_unknown_label(monkeypatch, action, value):
+    reply = _Reply(json.dumps({"bright": value, "pres": None}))
+    monkeypatch.setattr(ops.requests, "post", lambda *a, **kw: reply)
+    result, text = _run(action, ["pres", "bright"])
+    assert result.ok and not result.data["partial"] and reply.closed
+    assert [r["word"] for r in result.data["rows"]] == ["pres", "bright"]
+    assert "| pres | Нет оценки |" in text and value in text
+
+
+def test_only_unknown_is_an_honest_result_but_no_keys_is_a_failure(monkeypatch):
+    responses = iter([_Reply('{"pres":null}'), _Reply('{}'), _Reply('{"pres":"B7"}')])
+    monkeypatch.setattr(ops.requests, "post", lambda *a, **kw: next(responses))
+    result, text = _run("level", ["pres"])
+    assert result.ok and not result.data["partial"] and "Нет оценки" in text
+    assert not ops.research_word_set("level", ["pres"]).ok
+    assert not ops.research_word_set("level", ["pres"]).ok
+
+
 def test_cancel_while_streaming_closes_socket(monkeypatch):
     reply = _Reply('{"bright":"B1"}')
     checks = iter([None, None])

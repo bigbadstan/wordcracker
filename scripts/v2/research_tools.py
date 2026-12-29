@@ -320,9 +320,14 @@ def _estimate(action, words):
     field = "translation_ru" if action == "translate" else "cefr_estimate"
     rows = [{"word": w, field: values[w] if _valid_value(action, values.get(w)) else None,
              "source": "model_estimate"} for w in words]
-    if not any(row[field] for row in rows):
+    # An explicit JSON null is an answer to the dictionary prompt. Keep
+    # the row and its original position. A missing key or invalid value
+    # is an incomplete batch and must never replace a saved selection.
+    incomplete = any(w not in values or (values[w] is not None and
+                     not _valid_value(action, values[w])) for w in words)
+    if incomplete and not any(row[field] for row in rows):
         raise ValueError
-    return {"rows": rows, "partial": any(not row[field] for row in rows)}
+    return {"rows": rows, "partial": incomplete}
 
 
 def _common(words):
