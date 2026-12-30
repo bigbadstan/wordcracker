@@ -212,7 +212,15 @@
   function profileOperation(profile, author, level = profile.level) {
     if (!profile.enabled || !level || !levelOK(level)) return null;
     const {read,known,focus} = profile;
-    const params = {cefr:level, read:[...read],known:[...known],focus:[...focus]};
+    // Preserve each displayed spelling but match the scorer's Latin casefold.
+    const seen = new Set();
+    const unique = word => {
+      const key = word.replace(/ß/g, "ss");
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    };
+    const params = {cefr:level,read:[...read],known:known.filter(unique),focus:focus.filter(unique)};
     if (author) {
       if (author.author_name) params.author_name = author.author_name;
       if (author.author_label) params.author_label = author.author_label;
@@ -227,21 +235,34 @@
     const q = question.trim().toLowerCase().replace(/[.!?]+$/, "").trim().replace(/\s+/g," ");
     const explicit = /^(?:(?:(?:подбери|посоветуй|порекомендуй|покажи|дай)(?: мне)? (?:книги|книгу|что почитать|подборку)|что (?:мне )?почитать|книги) (?:по (?:моему )?профилю|для меня)|(?:recommend books (?:for me|based on my profile)|my reading recommendations|подборка по профилю))$/u;
     const personal = /^(?:что (?:мне )?почитать(?: дальше)?|(?:посоветуй|порекомендуй|подбери) мне (?:книгу|книги)|what should i read(?: next)?)$/u;
-    const change = active?.action === "reader" &&
-      q.match(/^(?:(?:а|на|для|теперь|уровень|now|at|for|what about) )*([abcавс][12])$/u);
     const direct = explicit.test(q);
-    if (!direct && !change && !personal.test(q)) return null;
+    const branch = active?.action === "reader" && active.scope?.intent === "learning_books";
+    const change = branch &&
+      q.match(/^(?:(?:а|на|для|теперь|если|у меня|уровень|уровня|now|at|for|level|what about) )*([abcавс][12])$/u);
+    // A conversational preposition alone is not a request to share reading marks.
+    const byName = q.match(/^(?:(?:а|теперь|now) )*(?:у|by) ([\p{L}-]{2,50}(?: [\p{L}-]{2,30}){0,2})$/u);
+    const authorEdit = byName &&
+      !/^(?:меня|нас|тебя|вас|него|неё|нее|них|кого|какого|какой|the|a|an|my|your|any|what|how|which|whom|no)(?: |$)/u.test(byName[1]) &&
+      (!byName[1].includes(" ") || /(?:^| )(?:\p{Lu}[\p{L}-]+ ){1,2}\p{Lu}[\p{L}-]+[.!?]*$/u.test(question.trim()));
+    const edit = branch && !direct && (change || personal.test(q) ||
+      /^(?:(?:а|теперь|только|первые|покажи|топ|top|only|first|show|the|now) )+[1-9]\d?(?: (?:книг[аиу]?|books?))?$/u.test(q) ||
+      /^(?:(?:а|теперь|now) )*(?:без архаизмов|without archaic words)$/u.test(q) ||
+      authorEdit);
+    if (!direct && !edit && !personal.test(q)) return null;
     const profile = projection(state);
-    const level = change ? change[1].toUpperCase().replace("А","A").replace("В","B").replace("С","C") : profile.level;
+    const level = change ? change[1].toUpperCase().replace("А","A").replace("В","B").replace("С","C")
+      : edit ? active.scope.cefr || profile.level : profile.level;
     if (!profile.enabled || !level) {
-      if (!direct && (change || !profile.enabled || !profile.results)) return null;
+      if (!direct && (edit || !profile.enabled || !profile.results)) return null;
       return {version:1,source:null,action:"reader",params:{reason:profile.enabled ? "level" : "disabled"}};
     }
-    // A personal request on an author's card should respect that branch.
-    const author = change ? authorInfo(active.scope) :
+    // A branch explicitly opened for all authors has no default author.
+    const author = edit ? authorInfo(active.scope) :
       (!direct && active && authorInfo(active.scope)) || profile.authors[0];
-    const source = change ? {id:active.id,scope:copyScope(active.scope),words:[]} : null;
-    return {version:1,source,...profileOperation(profile,author,level)};
+    const source = edit ? {id:active.id,scope:copyScope(active.scope),words:[]} : null;
+    const operation = profileOperation(profile,author,level);
+    if (edit) operation.params.followup = true;
+    return {version:1,source,...operation};
   }
 
   function decode(raw, remote = false) {

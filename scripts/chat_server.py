@@ -107,8 +107,8 @@ PAGE = r"""<!doctype html>
   :root { color-scheme: dark; }
   body { font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
          background:#1c1f24; color:#eaeaea; margin:0;
-         display:flex; flex-direction:column; height:100vh; }
-  header { padding:12px 18px; border-bottom:1px solid #2f343c; display:flex;
+         display:flex; flex-direction:column; height:100vh; height:100dvh; }
+  header { position:relative; padding:12px 18px; border-bottom:1px solid #2f343c; display:flex;
            align-items:center; gap:12px; }
   header h1 { margin:0; font-size:16px; }
   header .meta { color:#888; font-size:12px; }
@@ -120,8 +120,8 @@ PAGE = r"""<!doctype html>
   .msg.assistant { background:#262a31; border-left:3px solid #50e3c2;
                    padding:10px 14px; border-radius:6px; }
   .msg.error { background:#3b1f22; border-left:3px solid #e05a5a; padding:10px 14px; }
-  .meta-row { color:#888; font-size:11px; margin-top:6px; font-variant-numeric:tabular-nums; }
-  details.trace { margin-top:6px; color:#888; font-size:12px; }
+  .meta-row { color:#b0bac8; font-size:11px; margin-top:6px; font-variant-numeric:tabular-nums; }
+  details.trace { margin-top:8px; color:#b0bac8; font-size:12px; }
   details.trace summary { cursor:pointer; user-select:none; }
   details.trace pre { background:#1a1d22; padding:8px; border-radius:4px;
                       overflow-x:auto; font-size:11px; max-height:200px; }
@@ -144,18 +144,11 @@ PAGE = r"""<!doctype html>
   /* Sprint 10: badges shown next to the assistant bubble */
   .badges { display:flex; gap:6px; margin-top:6px; flex-wrap:wrap; font-size:11px; }
   .badge { padding:2px 7px; border-radius:9px; font-variant-numeric:tabular-nums; }
-  .badge.intent  { background:#2d3a4d; color:#a0c4ff; }
   .badge.critic.ok    { background:#1e3a2e; color:#7ed321; }
   .badge.critic.warn  { background:#3a3320; color:#e0a04e; }
-  .badge.engine  { background:#2a2630; color:#b599e5; }
-  .copy-btn      { background:transparent; color:#888; border:1px solid #2f343c;
+  .copy-btn, .flag-btn { background:transparent; color:#bbc3ce; border:1px solid #414751;
                    font-size:11px; padding:2px 8px; border-radius:4px; cursor:pointer; }
   .copy-btn:hover { color:#eaeaea; border-color:#50e3c2; }
-  /* Sprint 22+ — feedback button «🚩 неправильный». Discoverable but
-     not loud — soft red so users notice it's available without it
-     screaming at them on every correct answer. */
-  .flag-btn      { background:transparent; color:#888; border:1px solid #2f343c;
-                   font-size:11px; padding:2px 8px; border-radius:4px; cursor:pointer; }
   .flag-btn:hover { color:#e08080; border-color:#7a3a3a; }
   .flag-btn:disabled { opacity:0.6; cursor:wait; }
   .flag-btn-sent { color:#7ed321 !important; border-color:#1e3a2e !important; }
@@ -164,13 +157,14 @@ PAGE = r"""<!doctype html>
                    font-size:11px; padding:2px 8px; border-radius:4px; cursor:pointer;
                    margin-top:6px; }
   .retry-scope:hover { color:#eaeaea; border-color:#a0c4ff; }
-  /* Sprint 11.5 sticky stats footer */
-  #stats-footer  { padding:4px 18px; border-top:1px solid #2f343c; background:#161a1f;
-                   color:#666; font-size:11px; font-variant-numeric:tabular-nums;
-                   display:flex; gap:14px; align-items:center; }
-  #stats-footer .stat-key { color:#555; }
+  #service-info { color:#a5acb7; }
+  #service-info summary { cursor:pointer; }
+  #stats-footer { position:absolute; z-index:12; left:12px; top:calc(100% - 4px);
+                  padding:14px; background:#20252d; color:#b8c1cb; max-width:calc(100vw - 58px);
+                  border:1px solid #3e4753; border-radius:8px; font-size:12px;
+                  box-shadow:0 6px 16px #0003; display:grid; gap:8px; }
   #stats-footer .stat-val { color:#a0c4ff; }
-  #stats-footer .stat-warn { color:#e0a04e; }
+  #stats-footer .stat-warn { color:#ffcc8e; }
   @keyframes dots { 0% { content:""; } 25% { content:"."; } 50% { content:".."; } 75% { content:"..."; } }
   @keyframes spin { to { transform: rotate(360deg); } }
   table { border-collapse:collapse; margin:8px 0; }
@@ -180,13 +174,13 @@ PAGE = r"""<!doctype html>
   pre  { background:#1a1d22; padding:8px; border-radius:4px; overflow-x:auto; }
   form { display:flex; gap:8px; padding:12px 18px; border-top:1px solid #2f343c;
          background:#161a1f; }
-  textarea { flex:1; background:#1a1d22; color:#eaeaea; border:1px solid #2f343c;
+  textarea { min-width:0; flex:1; background:#1a1d22; color:#eaeaea; border:1px solid #2f343c;
              border-radius:4px; padding:8px 10px; font-family:inherit; resize:none;
              min-height:42px; max-height:200px; }
   button { background:#50e3c2; border:0; color:#0a0c10; font-weight:600;
            padding:0 18px; border-radius:4px; cursor:pointer; }
   button:disabled { opacity:0.5; cursor:wait; }
-  button.secondary { background:transparent; color:#888; border:1px solid #2f343c;
+  button.secondary { background:transparent; color:#bbc3ce; border:1px solid #414751;
                      font-weight:normal; padding:0 12px; }
   a { color:#7ed321; }
   .hint { color:#666; font-size:12px; padding:0 18px 8px 18px; }
@@ -217,7 +211,7 @@ PAGE = r"""<!doctype html>
   #suggestions:empty { display:none; padding:0; }
   /* Tiny expand button that lives next to clear in the header */
   .show-hints-btn { background:transparent; border:1px solid #2f343c;
-                    color:#666; padding:3px 10px; border-radius:12px;
+                    color:#bbc3ce; padding:3px 10px; border-radius:12px;
                     font-size:11px; cursor:pointer; }
   .show-hints-btn:hover { color:#a0c4ff; border-color:#a0c4ff; }
   /* v2.8 progressive help overlay — appears after 3 consecutive clarify */
@@ -254,18 +248,20 @@ PAGE = r"""<!doctype html>
                             font-weight:600; padding:8px 20px;
                             border:0; border-radius:4px; cursor:pointer; }
   #onboarding-card button:hover { background:#7ee3c8; }
-  body {height:100dvh}
   #log {min-height:0;overflow-wrap:anywhere}
   .msg {overflow-x:auto}
   /* Keep words and numeric values intact. Scroll wide tables inside the
      message instead of breaking a count across several lines. */
   .msg table {display:block; overflow-x:auto; max-width:100%; overflow-wrap:normal}
   .msg :is(td, th) {font-variant-numeric:tabular-nums}
-  #q {min-width:0}
   @media(max-width:740px) {
-    header {flex-wrap:wrap; gap:6px; padding:8px}
     header h1 {font-size:14px}
-    header .meta, #stats-footer {display:none}
+    header h1 span {display:none}
+    .badges button, details.trace summary {padding-block:6px}
+    header {gap:5px; padding:9px 8px; flex-wrap:wrap}
+    header button, header .show-hints-btn, header button.secondary {padding:4px 7px; font-size:12px}
+    #f button {padding-inline:10px}
+    #stats-footer {overflow-wrap:anywhere}
     #log, #f {padding:8px}
     .msg.assistant {padding:8px}
     #onboarding-card {max-height:80dvh; overflow:auto}
@@ -293,12 +289,21 @@ PAGE = r"""<!doctype html>
   </div>
 </div>
 <header>
-  <h1>__ASSISTANT_NAME__ · wordcracker</h1>
-  <span class=meta title="__VERSION_TOOLTIP__">__VERSION_DISPLAY__</span>
+  <h1>__ASSISTANT_NAME__<span> · wordcracker</span></h1>
+  <details class=meta id=service-info>
+    <summary title="__VERSION_TOOLTIP__">Версия</summary>
+    <div id=stats-footer>
+      <span class=stat-val>__VERSION_DISPLAY__</span>
+      <span>Запросов <b id=stat-total>—</b></span>
+      <span>Среднее время <b id=stat-avg>—</b></span>
+      <span>Кэш <b id=stat-cache>—</b></span>
+      <span>Замечания <b id=stat-critic>—</b></span>
+    </div>
+  </details>
   <span style="flex:1"></span>
   <button class="show-hints-btn" type=button onclick="toggleHints()"
-          title="показать примеры запросов">💡 примеры</button>
-  <button class=secondary type=button onclick="clearHistory()">clear</button>
+          title="показать примеры запросов">Примеры</button>
+  <button class=secondary type=button onclick="clearHistory()">Очистить</button>
 </header>
 <div id=research></div>
 <div id=log></div>
@@ -313,18 +318,9 @@ PAGE = r"""<!doctype html>
 </div>
 <form id=f>
   <textarea id=q placeholder="Ctrl+Enter — отправить" autofocus></textarea>
-  <button id=send>send</button>
+  <button id=send>Отправить</button>
   <button id=cancel type=button hidden>Стоп</button>
 </form>
-<div id=stats-footer>
-  <span class=stat-key>queries:</span><span id=stat-total class=stat-val>—</span>
-  <span class=stat-key>avg:</span><span id=stat-avg class=stat-val>—</span>
-  <span class=stat-key>cache:</span><span id=stat-cache class=stat-val>—</span>
-  <span class=stat-key>critic flags:</span><span id=stat-critic class=stat-val>—</span>
-  <span style="flex:1"></span>
-  <span class=stat-key id=stat-window>last 256 reqs</span>
-</div>
-
 <script src="https://cdn.jsdelivr.net/npm/markdown-it@15.2.2/dist/browser/markdown-it.umd.min.js"
         integrity="sha384-K4ueYKd4VOZxiQUemn/SRdg25iLyQSuNqBWsLdFa9pA5w6zZWGJvQNhknS/LGSjZ"
         crossorigin="anonymous" referrerpolicy="no-referrer"></script>
@@ -424,7 +420,7 @@ function saveHistory(h) {
   }
 }
 function clearHistory() {
-  if (confirm('Очистить диалог и результаты? Именованные подборки сохранятся.')) {
+  if (confirm('Очистить диалог и результаты? Подборки и ручные отметки сохранятся.')) {
     activeRequest?.abort();
     transcript = [];
     if (!signedIn) writeSetting(HKEY, null);
@@ -455,6 +451,29 @@ function toggleHints() {
   host.classList.add('force-show');
 }
 
+function addTrace(container, result, intent) {
+  const calls = result.tool_calls || [];
+  if (!calls.length && !intent) return;
+  const det = document.createElement('details');
+  det.className = 'trace';
+  const title = document.createElement('summary');
+  title.textContent = 'Как получен ответ' +
+    (Number.isFinite(result.elapsed_sec) ? ' · ' + String(result.elapsed_sec).replace('.', ',') + ' с' : '');
+  const meta = document.createElement('div');
+  meta.className = 'meta-row';
+  meta.textContent = [intent, 'Вызовов ' + calls.length, 'Итераций ' + (result.iterations ?? '—')].filter(Boolean).join(' · ');
+  det.append(title, meta);
+  if (calls.length) {
+    const pre = document.createElement('pre');
+    pre.textContent = calls.map(tc =>
+      '· ' + tc.name + '(' + JSON.stringify(tc.args || {}) + ')\n  → ' +
+      (tc.ok === false ? 'Шаг не выполнен' : tc.result_summary || 'Готово')
+    ).join('\n\n');
+    det.appendChild(pre);
+  }
+  container.appendChild(det);
+}
+
 function render(role, text, extras, partial = false) {
   const div = document.createElement('div');
   div.className = 'msg ' + role;
@@ -467,23 +486,7 @@ function render(role, text, extras, partial = false) {
       note.textContent = 'Ответ частичный. Часть дополнительных данных недоступна.';
       div.prepend(note);
     }
-    if (extras) {
-      const meta = document.createElement('div');
-      meta.className = 'meta-row';
-      meta.textContent = `${extras.iterations} iter · ${extras.elapsed_sec}s · ${extras.tool_calls.length} call(s)`;
-      div.appendChild(meta);
-      if (extras.tool_calls.length) {
-        const det = document.createElement('details');
-        det.className = 'trace';
-        det.innerHTML = '<summary>tool trace</summary>';
-        const pre = document.createElement('pre');
-        pre.textContent = extras.tool_calls.map(tc =>
-          `· ${tc.name}(${JSON.stringify(tc.args)})\n  → ${tc.result_summary}`
-        ).join('\n\n');
-        det.appendChild(pre);
-        div.appendChild(det);
-      }
-    }
+    if (extras) addTrace(div, extras, extras.intent);
   } else {
     div.textContent = text;
   }
@@ -544,7 +547,7 @@ async function submit(text, context = notebook.context(text), payload) {
   live.className = 'msg assistant';
   const status = document.createElement('div');
   status.className = 'live-status';
-  status.innerHTML = '<div class=think role=status>Составляю план</div><div class=plan></div><div class=steps></div>';
+  status.innerHTML = '<div class=think role=status>Составляю план</div><details class=trace><summary>Ход запроса</summary><div class=plan></div><div class=steps></div></details>';
   const stepsLog = status.querySelector('.steps');
   live.appendChild(status);
   log.appendChild(live);
@@ -602,7 +605,7 @@ async function submit(text, context = notebook.context(text), payload) {
           }
           case 'tool_skip':
             skipped++;
-            phase = 'Шаг пропущен · ' + ev.name;
+            phase = 'Шаг пропущен';
             break;
           case 'budget_exceeded':
             streamError = true;
@@ -611,7 +614,7 @@ async function submit(text, context = notebook.context(text), payload) {
           case 'iter': {
             const row = document.createElement('div');
             row.className = 'iter';
-            row.textContent = '— iteration ' + ev.n + ' —';
+            row.textContent = '— Итерация ' + ev.n + ' —';
             stepsLog.appendChild(row);
             break;
           }
@@ -619,7 +622,7 @@ async function submit(text, context = notebook.context(text), payload) {
             total = ev.total || total;
             const n = (ev.step_idx ?? (tools.length + skipped)) + 1;
             const subject = ev.args?.word ?? ev.args?.lemma ?? ev.args?.pg_id;
-            phase = 'Шаг ' + n + (total ? ' из ' + total : '') + ' · ' + ev.name +
+            phase = 'Шаг ' + n + (total ? ' из ' + total : '') +
               (subject ? ' · ' + String(subject).slice(0, 80) : '');
             const row = document.createElement('div');
             row.className = 'row run';
@@ -635,13 +638,13 @@ async function submit(text, context = notebook.context(text), payload) {
           case 'tool_result': {
             const row = toolRows.get(ev.name);
             incomplete ||= ev.ok !== true;
-            phase = ev.ok === true ? 'Обрабатываю данные' : 'Шаг не выполнен · ' + ev.name;
+            phase = ev.ok === true ? 'Обрабатываю данные' : 'Шаг не выполнен';
             if (row) {
               row.classList.remove('run');
               row.classList.add(ev.ok === true ? 'ok' : 'fail');
               toolRows.delete(ev.name);
               const ms = document.createElement('span'); ms.className = 'ms';
-              ms.textContent = ev.ms + ' ms';
+              ms.textContent = ev.ms + ' мс';
               row.appendChild(ms);
             }
             if (tools.length) tools[tools.length-1].result_summary = ev.summary;
@@ -650,9 +653,7 @@ async function submit(text, context = notebook.context(text), payload) {
           case 'intent':
             intentLabel = ev.label;
             intentConfidence = ev.confidence;
-            // Update the live-status header so the user sees the planner
-            // verdict immediately.
-            phase = 'Составляю план · ' + ev.label;
+            phase = 'Составляю план';
             break;
           case 'critic':
             criticInfo = ev;
@@ -700,17 +701,8 @@ async function submit(text, context = notebook.context(text), payload) {
       live.prepend(warning);
     }
 
-    // Sprint 10 badges row: engine / intent / critic / copy button.
     const badges = document.createElement('div');
     badges.className = 'badges';
-    const eng = document.createElement('span');
-    eng.className = 'badge engine'; eng.textContent = 'v2';
-    badges.appendChild(eng);
-    if (intentLabel) {
-      const b = document.createElement('span');
-      b.className = 'badge intent'; b.textContent = 'intent: ' + intentLabel;
-      badges.appendChild(b);
-    }
     if (criticInfo && !streamError && !incomplete) {
       const b = document.createElement('span');
       const clean = criticInfo.status === 'checked' && criticInfo.verified === true && !criticInfo.issues_flagged;
@@ -730,11 +722,15 @@ async function submit(text, context = notebook.context(text), payload) {
     if (answerText) {
       const copyBtn = document.createElement('button');
       copyBtn.className = 'copy-btn'; copyBtn.type = 'button';
-      copyBtn.textContent = 'copy';
-      copyBtn.onclick = () => {
-        navigator.clipboard.writeText(answerText);
-        copyBtn.textContent = 'copied ✓';
-        setTimeout(() => copyBtn.textContent = 'copy', 1200);
+      copyBtn.textContent = 'Копировать';
+      copyBtn.onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(answerText);
+          copyBtn.textContent = 'Скопировано';
+        } catch {
+          copyBtn.textContent = 'Не удалось скопировать';
+        }
+        setTimeout(() => copyBtn.textContent = 'Копировать', 1600);
       };
       badges.appendChild(copyBtn);
 
@@ -744,11 +740,11 @@ async function submit(text, context = notebook.context(text), payload) {
       // user note via prompt. Admin reviews at /admin/bad_answers.
       const flagBtn = document.createElement('button');
       flagBtn.className = 'flag-btn'; flagBtn.type = 'button';
-      flagBtn.textContent = '🚩 неправильный';
-      flagBtn.title = 'Пометить ответ как кривой — отправляется админу для разбора';
+      flagBtn.textContent = 'Сообщить об ошибке';
+      flagBtn.title = 'Отправить вопрос и ответ администратору для проверки';
       flagBtn.onclick = async () => {
         const note = window.prompt(
-            'Что не так с ответом? (опционально, можно оставить пустым)',
+            'Администратор получит вопрос, ответ и детали запроса. При желании добавьте комментарий.',
             '');
         if (note === null) return;  // user cancelled
         flagBtn.disabled = true;
@@ -811,24 +807,8 @@ async function submit(text, context = notebook.context(text), payload) {
       resetClarifyStreak();
     }
 
-    if (Array.isArray(final.tool_calls)) {
-      const meta = document.createElement('div');
-      meta.className = 'meta-row';
-      meta.textContent = `${final.iterations} iter · ${final.elapsed_sec}s · ${final.tool_calls.length} call(s)`;
-      live.appendChild(meta);
-      if (final.tool_calls.length) {
-        const det = document.createElement('details');
-        det.className = 'trace';
-        det.innerHTML = '<summary>tool trace</summary>';
-        const pre = document.createElement('pre');
-        pre.textContent = final.tool_calls.map(tc =>
-          `· ${tc.name}(${JSON.stringify(tc.args)})\n  → ${tc.ok === false ? 'Шаг не выполнен' : tc.result_summary}`
-        ).join('\n\n');
-        det.appendChild(pre);
-        live.appendChild(det);
-      }
-    }
     if (request.signal.aborted || !live.isConnected) return;
+    addTrace(live, final, intentLabel);
     if (!streamError) {
       if (!incomplete && final.research) notebook.commit(final.research, text, answerText);
       history.push({role: 'assistant', content: answerText, partial: incomplete});
@@ -837,9 +817,7 @@ async function submit(text, context = notebook.context(text), payload) {
       renderError('Ответ неполный и не добавлен в историю.', text, context, payload);
     }
     log.scrollTop = log.scrollHeight;
-    // v2.5: refresh the footer immediately so user sees the new
-    // count/avg without waiting for the next 10s tick.
-    refreshStats();
+    if (stats.open) refreshStats();
   } catch {
     const visible = live.isConnected;
     live.remove();
@@ -856,7 +834,7 @@ async function submit(text, context = notebook.context(text), payload) {
     cancel.hidden = true;
     send.disabled = false;
     if (!WCAccount.signal.aborted) workspace.busy(false);
-    send.textContent = 'send';
+    send.textContent = 'Отправить';
     q.focus();
   }
 }
@@ -951,12 +929,12 @@ function useExample(text) {
   document.getElementById('f').requestSubmit();
 }
 
-// Sprint 11.5 / v2.5: poll /api/stats every 10s so the sticky footer shows
-// live counters from the in-process ring buffer. v2.5 cut the interval
-// from 30s → 10s + added an explicit refresh after each user submit,
-// since Stan's 2026-05-18 demon round noticed the counters looked frozen
-// during fast-paced sessions. Failures are silent — footer just keeps
-// the last successful values.
+// Load service diagnostics only when the version disclosure is open.
+const stats = document.getElementById('service-info');
+stats.querySelector('summary').textContent = stats.querySelector('.stat-val').textContent.split(' · ')[0];
+document.addEventListener('click', e => { if (!stats.contains(e.target)) stats.open = false; }, {signal:WCAccount.signal});
+document.addEventListener('keydown', e => { if (e.key === 'Escape') stats.open = false; }, {signal:WCAccount.signal});
+stats.addEventListener('toggle', () => { if (stats.open) refreshStats(); });
 async function refreshStats() {
   try {
     const r = await fetch('/api/stats', {cache: 'no-store', signal: WCAccount.signal});
@@ -981,10 +959,7 @@ async function refreshStats() {
     }
   } catch (e) { /* silent */ }
 }
-refreshStats();
-const statsTimer = setInterval(refreshStats, 10000);
 WCAccount.signal.addEventListener('abort', () => {
-  clearInterval(statsTimer);
   activeRequest?.abort();
   transcript = [];
   q.value = '';

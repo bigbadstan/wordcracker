@@ -243,7 +243,8 @@ def _reader_params(params):
         _require(params["reason"] in ("disabled", "level"))
         return params
     required = {"cefr", "known", "read", "focus"}
-    _require(required <= set(params) <= required | {"author_name", "author_label"})
+    _require(required <= set(params) <= required | {"author_name", "author_label", "followup"})
+    _require("followup" not in params or params["followup"] is True)
     known, _ = _reader_lists(params)
     focus = _word_list(params["focus"])
     # The scorer folds typographic apostrophes and case. Match that
@@ -263,13 +264,51 @@ def _reader_entity(params):
     return e
 
 
-def _reader_plan(question, params):
+def _reader_edit(question, source, params):
+    """Apply only a narrow reading edit to the selected card.
+
+    Author, level and display limits belong to this branch. Private marks
+    come from the current request, never from a historical snapshot.
+    """
+    _, e = _read_scope(source["scope"])
+    e.lang_hint = "en"
+    e.raw_misc["reader"] = {k: params[k] for k in ("read", "known", "focus")}
+    text = " ".join(edits.normalize_cefr(question).strip(" .?!").split())
+    tail = edits._PREFIX.sub("", text)
+    count = re.fullmatch(r"(?:(?:первые|топ|top|first)[ -]*)?([1-9][0-9]?)(?: (?:книг[аиу]?|books?))?",
+                         tail, re.I)
+    level = re.fullmatch(r"(?:(?:если|у меня|для|на|уровень|уровня|for|at|what about|level) )*([abc][12])",
+                         tail, re.I)
+    if count:
+        e.top_n = int(count[1])
+    elif level:
+        e.cefr = level[1].upper()
+    elif re.fullmatch(r"без архаизмов|without archaic words", tail, re.I):
+        e.exclude_archaic = True
+    elif re.fullmatch(r"что (?:мне )?почитать(?: дальше)?|what should i read(?: next)?"
+                      r"|(?:посоветуй|порекомендуй|подбери) мне (?:книгу|книги)", tail, re.I):
+        pass
+    elif (re.fullmatch(r"(?:у|by) [^\d,!?]+", tail, re.I)
+          and not re.search(r"\b(?:и|или|and|or|без|кроме|except|not)\b", tail, re.I)
+          and (change := edits._change(text)) and change[0] == "author"):
+        author = change[1]
+        if not (author.author_regex.endswith(",") and (e.author_regex or "").startswith(author.author_regex)):
+            e = edits._apply("learning_books", e, *change)
+    else:
+        return edits._clarify(question, "Уточните автора, уровень или число книг для этой подборки.",
+                              "Please specify an author, level or book count for this reading list.")
+    return build("learning_books", e)
+
+
+def _reader_plan(question, params, source):
     if params.get("reason") == "disabled":
         return edits._clarify(question, "Персонализация выключена. Её можно включить в профиле читателя.",
                               "Personalization is off. You can turn it on in your reader profile.")
     if params.get("reason") == "level":
         return edits._clarify(question, "Выберите уровень в профиле читателя или спросите «Какие книги подойдут для B2?».",
                               "Choose a level in your reader profile or ask which books suit you at B2.")
+    if params.get("followup"):
+        return _reader_edit(question, source, params)
     return build("learning_books", _reader_entity(params))
 
 
@@ -310,6 +349,11 @@ def validate(context):
         if context["action"] == "reader":
             _require(not selected and (not source or not source["words"] and
                      source["scope"].get("intent") == "learning_books"))
+            if context["params"].get("followup"):
+                _require(source and source["scope"].get("cefr") and
+                         source["scope"].get("lang_hint", "en") == "en" and
+                         set(source["scope"]) <= {"intent", "cefr", "lang_hint", "top_n",
+                                                 "author_name", "author_label", "exclude_archaic"})
     else:
         _require("params" not in context)
 
@@ -380,7 +424,7 @@ class Turn:
 
     def resolve(self, question: str) -> QueryPlan | None:
         if self.action == "reader":
-            return _reader_plan(question, self.params)
+            return _reader_plan(question, self.params, self.source)
         source = self.source or {}
         pool = source.get("words", [])
         selected = set(self.selected)

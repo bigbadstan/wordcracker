@@ -36,7 +36,13 @@ export function ResultTable({ table }: { table: Table }) {
     return [...table.rows].sort((r1, r2) => sort.dir * compareCells(r1[sort.col], r2[sort.col]));
   }, [table.rows, sort]);
 
-  const idColIdx: Record<string, number> = {};
+  // Persisted snapshots contain scalar cells only. Reconstruct supported
+  // actions from the same bounded column names used by table_extract.py.
+  const bookId = table.columns.includes("pg_id") ? "pg_id" :
+    /^top_books_by_(downloads|country|recency)$/.test(table.tool) && table.columns.includes("id") ? "id" : null;
+  const book = table.columns.find(c => ["title","book","book_title"].includes(c));
+  const word = table.columns.find(c => ["word","token","ngram","lemma"].includes(c));
+  const idColIdx: Record<string, number> = Object.create(null);
   table.columns.forEach((c, i) => (idColIdx[c] = i));
 
   return (
@@ -66,14 +72,19 @@ export function ResultTable({ table }: { table: Table }) {
             <tr key={ri}>
               {row.map((cell, ci) => {
                 const col = table.columns[ci];
-                const meta = table.col_meta?.[col];
+                const meta = table.col_meta?.[col] ?? (
+                  bookId && col === book && /^PG[1-9][0-9]{0,8}$/.test(String(row[idColIdx[bookId]]))
+                    ? {kind:"book", id_col:bookId}
+                    : col === word ? {kind:"word", id_col:undefined} : null);
                 const q =
                   meta && cell != null
                     ? queryFor(meta.kind, String(cell), meta.id_col != null ? row[idColIdx[meta.id_col]] : undefined)
                     : null;
                 return q ? (
-                  <td key={ci} className="cell-link" data-query={q.token} onClick={() => void send(q.question)}>
-                    {String(cell)}
+                  <td key={ci}>
+                    <button type="button" className="cell-link" data-query={q.token} onClick={() => void send(q.question)}>
+                      {String(cell)}
+                    </button>
                   </td>
                 ) : (
                   <td key={ci} className={typeof cell === "number" ? "cell-num" : undefined}>

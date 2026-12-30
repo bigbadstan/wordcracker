@@ -105,7 +105,7 @@
     element.append(root);
 
     let state = model.get();
-    let locked = false, expanded = !!state.activeId, folded = false;
+    let locked = false, expanded = !!state.activeId, folded = false, more = false;
     let message = "", disposePreview, modalStatus, refreshReader, anchor = -1;
     const active = () => state.items.find(item => item.id === state.activeId);
     const itemNo = id => state.items.findIndex(item => item.id === id) + 1;
@@ -718,24 +718,34 @@
       const subset = state.selected;
       const n = chosen().length;
       const line = node("div", "wr-row wr-selection");
-      const summary = node("strong", "wr-grow", subset.length ? "Выбрано " + n + " из " + words.length : "Весь список · " + count(n));
+      const summary = node("strong", "wr-grow", subset.length ? n + " из " + words.length : count(n));
+      if (subset.length) summary.prepend(node("span", "wr-selected", "Выбрано "));
       line.append(summary);
       const select = (values, focus) => {
         if (!locked) {
+          anchor = focus ?? -1;
           model.select(values);
-          if (focus != null) panel.querySelectorAll(".wr-chip")[focus]?.focus({preventScroll:true});
+          // Presets and reset can hide their own button. Leave keyboard
+          // focus on a visible word rather than on the detached control.
+          const group = panel.querySelector(".wr-chips");
+          if (group && focus == null) group.scrollTop = 0;
+          panel.querySelectorAll(".wr-chip")[focus ?? 0]?.focus({preventScroll:true});
           announce();
         }
       };
       const all = button("Выбрать все", () => select(words), "wr-subtle");
       all.setAttribute("aria-label", "Выбрать все");
       all.append(node("span", "wr-short", "Все"));
-      all.disabled = subset.length === words.length;
+      all.hidden = !subset.length || subset.length === words.length;
       line.append(all);
-      if (words.length > 50) line.append(button("Первые 50", () => select(words.slice(0, 50)), "wr-subtle"));
-      if (words.length > 30) line.append(button("Первые 30", () => select(words.slice(0, 30)), "wr-subtle"));
+      for (const size of [50, 30]) {
+        if (words.length <= size) continue;
+        const preset = button("Первые " + size, () => select(words.slice(0, size)), "wr-subtle");
+        preset.hidden = !!subset.length;
+        line.append(preset);
+      }
       const reset = button("Сбросить", () => select([]), "wr-subtle");
-      reset.disabled = !subset.length;
+      reset.hidden = !subset.length;
       const add = button("В подборку", () => collections([...chosen()]), "wr-save", "plus");
       line.append(reset, add);
       const chips = node("div", "wr-chips");
@@ -748,7 +758,6 @@
             for (let j = Math.min(i, anchor); j <= Math.max(i, anchor); j++) selected.add(words[j]);
           } else if (selected.has(word)) selected.delete(word);
           else selected.add(word);
-          anchor = i;
           select(words.filter(w => selected.has(w)), i);
         }, "wr-chip");
         chip.dataset.word = word;
@@ -764,18 +773,39 @@
       });
       const actions = node("div", "wr-row wr-actions");
       const glyph = {usage:"chart", period:"trend", examples:"quote", compare:"compare"};
-      for (const [key, label] of Object.entries(labels)) {
-        const b = button(label, () => request(key), key === "usage" ? "wr-primary" : "", glyph[key]);
+      const short = {usage:"Частота", common:"Частые"};
+      const action = key => {
+        const b = button(labels[key], () => request(key), key === "usage" ? "wr-primary" : "", glyph[key]);
         b.dataset.action = key;
+        if (short[key]) {
+          b.setAttribute("aria-label", labels[key]);
+          b.append(node("span", "wr-short", short[key]));
+        }
         b.disabled = n > limit(key);
         if (b.disabled) b.title = "Выберите не более " + limit(key) + " слов.";
-        actions.append(b);
-      }
-      body.append(line, chips, actions);
-      const helper = n > 50 ? "Выберите до 50 слов, для перевода и уровня — до 30." :
-        "Частоты по данным wordfreq за период до 2021 года включительно. Частые — от 10 на миллион." +
-        (n > 30 ? " Для перевода и уровня выберите до 30 слов." : "");
-      body.append(node("small", "wr-caption", helper));
+        return b;
+      };
+      const other = node("div", "wr-row wr-other");
+      other.append(action("examples"), action("compare"), action("level"));
+      const help = node("small", "wr-caption",
+        "Частота по wordfreq до 2021 года включительно. Частые слова встречаются от 10 раз на миллион.");
+      const toggle = button("Ещё", () => {
+        more = !more;
+        showMore();
+        if (more && body.scrollHeight > body.clientHeight) body.scrollTop = body.scrollHeight;
+      }, "wr-subtle wr-more", "down");
+      const showMore = () => {
+        toggle.setAttribute("aria-expanded", String(more));
+        toggle.querySelector("span").textContent = more ? "Скрыть" : "Ещё";
+        other.hidden = help.hidden = !more;
+      };
+      showMore();
+      actions.append(action("usage"), action("common"), action("period"), action("translate"), toggle);
+      body.append(line, chips, actions, other);
+      if (n > 30) body.append(node("small", "wr-caption", n > 50
+        ? "Выберите до 50 слов, для перевода и уровня — до 30."
+        : "Для перевода и уровня выберите до 30 слов."));
+      body.append(help);
     }
 
     function draw() {
@@ -793,13 +823,15 @@
       title.setAttribute("aria-expanded", String(expanded));
       if (!expanded && item) title.append(node("small", null, "№ " + itemNo(item.id)));
       const shelf = button("Результаты", history, "wr-subtle", "history");
-      shelf.append(node("small", null, state.items.length));
+      if (state.items.length) shelf.append(node("small", null, state.items.length));
       shelf.disabled = !state.items.length || locked;
       const saved = button("Подборки", () => collections(), "wr-subtle", "folder");
-      saved.append(node("small", null, state.collections.length));
+      if (state.collections.length) saved.append(node("small", null, state.collections.length));
       saved.disabled = locked;
-      const collapse = symbol(expanded ? "Свернуть" : "Развернуть", toggle, expanded ? "up" : "down");
-      collapse.setAttribute("aria-expanded", String(expanded));
+      title.append(icon(expanded ? "up" : "down"));
+      title.title = expanded ? "Свернуть исследование" : "Развернуть исследование";
+      shelf.title = "Результаты";
+      saved.title = "Подборки";
       const local = node("span", "wr-local");
       local.append(icon(state.remote ? "account" : "device"), node("span", null, storage()));
       local.title = storageHelp();
@@ -812,7 +844,6 @@
         entry.disabled = locked;
         top.append(entry);
       }
-      top.append(collapse);
       panel.replaceChildren(top);
       if (!expanded) return;
       const body = node("fieldset", "wr-body");
@@ -830,6 +861,7 @@
         line.append(heading);
         if (hasPreview(item)) line.append(button("Ответ", () => preview(item), "wr-subtle", "read"));
         line.append(button("Снять контекст", () => change(() => model.activate(null), "Контекст снят."), "wr-subtle", "close"));
+        for (const b of line.querySelectorAll("button:not([title])")) b.title = b.textContent;
         body.append(line);
         const tags = description(item);
         if (tags.length) {
@@ -842,13 +874,12 @@
           const row = node("div", "wr-row");
           row.append(button("Отметить прочитанные книги", reader, "wr-save", "read"));
           body.append(row);
-        } else body.append(node("p", null, "Уточните запрос в чате, чтобы продолжить с этими условиями."));
+        }
       } else {
         body.append(node("p", null, state.items.length
           ? "Контекст снят. Выберите прошлый результат или откройте подборку."
           : "Запросите список слов в чате, например «Какие слова характерны для Оскара Уайльда?»"));
       }
-      body.append(node("small", "wr-mobile-local", storage()));
       panel.append(body);
       body.scrollTop = bodyScroll;
       const group = body.querySelector(".wr-chips");
@@ -862,6 +893,7 @@
       state = next || model.get();
       if (state.activeId !== before) {
         anchor = -1;
+        more = false;
         if (!folded && state.activeId) expanded = true;
         for (const old of panel.querySelectorAll(".wr-chips, .wr-body")) old.scrollTop = 0;
       }

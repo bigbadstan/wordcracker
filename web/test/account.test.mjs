@@ -74,3 +74,16 @@ test("only an immediate repeat or an offered canonical author uses the latest co
     assert.equal(requestHistory("repeat",incomplete,notebook).length,0);
   }
 });
+
+test("repeat targets the selected result without falling back to another branch",async()=>{
+  const selected={id:"active",...pairs[0]};
+  const {history,requestHistory}=await account([selected,{id:"other",...pairs[1]}]);
+  const turns=history();
+  assert.deepEqual(JSON.parse(JSON.stringify(requestHistory("повтори",turns,notebook))),[
+    {role:"user",content:selected.question},{role:"assistant",content:selected.answer_md}]);
+  assert.equal(requestHistory("repeat",turns,{...notebook,source:{id:"gone"}}).length,0);
+  for(const answer_md of ["", "  ", "я".repeat(40000)]){
+    selected.answer_md=answer_md;
+    assert.equal(requestHistory("repeat",turns,notebook).length,0);
+  }
+});

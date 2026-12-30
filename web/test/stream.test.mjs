@@ -218,3 +218,33 @@ test("a trace budget event cannot be upgraded to successful completion", async (
   assert.equal(state().status, "error");
   assert.deepEqual(state().history, []);
 });
+
+for (const failure of ["abort","503","tool_error"]) {
+  test("reader " + failure + " never queues past reading marks for retry", async t => {
+    const requests = [];
+    let release;
+    t.after(() => { delete globalThis.WCAccount; });
+    globalThis.WCAccount = {authHeaders:()=>({}),check:r=>r,
+      model:{context:()=>({version:1,source:null})}};
+    globalThis.fetch = async (_, init) => {
+      requests.push(JSON.parse(init.body));
+      if (requests.length > 1) return new Response(done());
+      if (failure === "abort") return new Promise(resolve => { release = resolve; });
+      return failure === "503" ? new Response("",{status:503}) : new Response(done({stop_reason:"tool_error"}));
+    };
+    const pending = state().send("Книги по профилю",{action:"reader",params:{known:["shore"]}});
+    if (failure === "abort") {
+      state().abort();
+      release(new Response(done()));
+    }
+    await pending;
+    assert.equal(state().retry,null);
+    assert.equal(state().question,"");
+    assert.match(state().error,/профиль/);
+    assert.equal(state().history.length,0);
+    await state().send();
+    assert.equal(requests.length,1);
+    await state().send("Частота fog");
+    assert.equal(requests[1].research.params,undefined);
+  });
+}
