@@ -7,7 +7,8 @@ import { useChat } from "./store";
 
 interface Notebook {
   get(): {activeId:string|null; items:Array<{id:string;answer_md:string;tables?:Table[]}>};
-  context(question?:string, operation?:Operation): Partial<Operation> & {version:number;source:{id:string;words:string[];scope:object}|null;selected:string[]};
+  subscribe(listener: (state: ReturnType<Notebook["get"]>)=>void):()=>void;
+  context(question?:string, operation?:Operation): Partial<Operation> & {version:number;source:{id:string;words:string[];scope:object}|null;selected?:string[]};
   commit(research: DoneEnvelope["research"], question:string, answer:string, tables:Table[]): boolean;
   clear(): void;
 }

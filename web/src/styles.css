@@ -16,7 +16,6 @@ h1 { font-size: 1.4rem; }
 .live-status { display: grid; grid-template-columns: 1fr auto; gap: 0.35rem 1rem;
   margin: 1rem 0; padding: 0.7rem 0.9rem; border-left: 3px solid #3a7bd5;
   background: #3a7bd511; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
-.live-status .plan { grid-column: 1 / -1; font-size: 0.9rem; opacity: 0.8; }
 .answer, .result-table { overflow-x: auto; }
 .tables { grid-template-columns: minmax(0, 1fr); }
 
@@ -43,3 +42,20 @@ h1 { font-size: 1.4rem; }
 .cell-link { color: #3a7bd5; cursor: pointer; text-decoration: underline dotted; }
 .cell-link:hover { background: #3a7bd511; }
 .export-btn { justify-self: start; padding: 0.45rem 0.9rem; cursor: pointer; }
+
+.source-tables { min-width: 0; }
+.source-tables summary { cursor: pointer; color: #3273c6; padding: .4rem 0; }
+.source-tables .result-table { margin: .6rem 0; }
+.tables .result-table { min-width: 0; }
+button.cell-link { font: inherit; text-align: left; padding: 0; background: none; border: none; }
+button.cell-link:hover { text-decoration: underline; }
+.query-form input:not([type]) { min-width: min(100%, 17rem); box-sizing: border-box; }
+@media (max-width: 560px) {
+  .app { padding: .6rem .75rem 2rem; }
+  h1 { margin: .5rem 0; }
+  .query-form { gap: .4rem; }
+  .query-form input:not([type]) { flex-basis: 100%; }
+  .query-form button { padding: .45rem .65rem; font-size: .94rem; }
+  .data-only { font-size: .84rem; }
+  .trace-call, .trace-event { flex-wrap: wrap; overflow-wrap: anywhere; }
+}

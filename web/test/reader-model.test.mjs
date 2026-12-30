@@ -76,3 +76,29 @@ test("only manual reader settings travel in notebook sync",async()=>{
   assert.equal(other.reader().known.length,0);
   assert.equal(other.readerRequest(),null);
 });
+
+test("reader edits use the current card and current marks, including an unrestricted author",()=>{
+  const {model:m,load} = create();
+  add(m,"s",{...d,intent:"author_closest"},"Doyle");
+  m.setReader({level:"B2"});
+  add(m,"r",{intent:"learning_books",lang_hint:"en",cefr:"B1"},"Что почитать?",{action:"reader"});
+  m.markKnown(["straße","strasse"],true);
+  m.markRead("PG244",true);
+  const restored=load();
+  for(const q of ["Теперь только 3","top 3","show the first 5 books","А у Уайльда?","by Oscar Wilde",
+      "Подбери мне книги","без архаизмов","уровня C1","level С1"]){
+    const ctx=restored.context(q);
+    assert.equal(ctx.source.id,"r",q);
+    assert.equal(ctx.params.followup,true,q);
+    assert.equal(ctx.params.author_name,undefined,q);
+    assert.equal(ctx.params.cefr,q.endsWith("1")?"C1":"B1",q);
+    assert.equal(ctx.params.known.length,1);
+    assert.deepEqual(plain(ctx.params.read),["PG244"]);
+  }
+  for(const q of ["у меня другой вопрос","а у нас что?","by the way, what is a sonnet?",
+      "by the way","у них","by what measure","топ слов у Уайльда","у автора какие слова?"]){
+    assert.equal(restored.context(q).params,undefined,q);
+  }
+  restored.setReader({enabled:false});
+  assert.equal(restored.context("Только 3").params,undefined);
+});

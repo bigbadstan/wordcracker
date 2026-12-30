@@ -13,8 +13,8 @@ export function ToolTrace() {
   if (!toolTrace.length && !trace.length) return null;
   return (
     <div className="tool-trace">
-      <button className="trace-toggle" onClick={() => setOpen(!open)}>
-        {open ? "▾" : "▸"} трасса ({toolTrace.length} tool / {trace.length} событий)
+      <button className="trace-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>
+        {open ? "▾" : "▸"} Как получен ответ
       </button>
       {open && (
         <div className="trace-body">

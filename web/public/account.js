@@ -163,11 +163,22 @@
   // Never go looking for a match in an older turn or another saved branch.
   function requestHistory(question, turns, research) {
     if (research?.version !== 1) return turns;
-    if (research.action || turns.length < 2) return [];
+    if (research.action) return [];
     const q = question.trim();
     const repeat = /^(?:повтори(?:те)?|repeat|снова|перепиши|перескажи|say\s+(?:it\s+)?again|повтор)\s*[?.!]?$/iu.test(q);
     const name = /^[A-Za-zЀ-ӿ'][A-Za-zЀ-ӿ'-]{1,49}\s*,\s+[A-Za-zЀ-ӿ'][A-Za-zЀ-ӿ'. -]{1,99}\s*[.!?]?$/u;
     if (!repeat && !name.test(q)) return [];
+    if (repeat && research.source?.id) {
+      const saved = model?.get().items ?? [];
+      const item = saved.find(r => r.id === research.source.id);
+      if (!item && saved.some(r => r.id)) return [];
+      if (item) {
+        if (!item.question?.trim() || !item.answer_md?.trim()) return [];
+        const pair = [{role:"user",content:item.question},{role:"assistant",content:item.answer_md}];
+        return new TextEncoder().encode(JSON.stringify(pair)).length + 8 <= 65536 ? pair : [];
+      }
+    }
+    if (turns.length < 2) return [];
     const [user, reply] = turns.slice(-2);
     if (user?.role !== "user" || reply?.role !== "assistant" ||
         !user.content?.trim() || !reply.content?.trim()) return [];

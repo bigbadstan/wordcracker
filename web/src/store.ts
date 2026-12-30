@@ -61,6 +61,14 @@ interface ChatState {
   exportXlsx: () => Promise<void>;
 }
 
+// A reader operation includes private marks. Never queue that snapshot for a
+// later retry after a cancellation, a network failure or a profile reset.
+function failed(retry: Retry | null, message: string | null) {
+  if (retry?.research?.action !== "reader") return {retry, error:message};
+  return {retry:null, question:"", error:
+    (message ? message + " " : "") + "Откройте профиль и запросите подборку заново с текущими настройками."};
+}
+
 let controller: AbortController | null = null;
 
 export const useChat = create<ChatState>((set, get) => ({
@@ -92,7 +100,8 @@ export const useChat = create<ChatState>((set, get) => ({
     if (get().status !== "streaming") return;
     controller?.abort();
     controller = null;
-    set({ status: "idle", answer: "", tables: [], trace: [], toolTrace: [], error: null });
+    set({ status: "idle", answer: "", tables: [], trace: [], toolTrace: [],
+          ...failed(get().retry, null) });
   },
 
   send: async (q, operation) => {
@@ -107,11 +116,6 @@ export const useChat = create<ChatState>((set, get) => ({
     // after Stop or activating another result. Editing starts a new query.
     const notebook = globalThis.WCAccount?.model;
     const prior = q === undefined && !operation ? get().retry : null;
-    if (prior?.research?.action === "reader") {
-      set({ retry:null, question:"", status:"idle",
-            error:"Откройте профиль и запросите подборку заново с текущими настройками." });
-      return;
-    }
     const source = prior?.research?.source;
     if (source && !notebook?.get().items.some(item => item.id === source.id)) {
       set({ retry:null, question:"", status:"idle",
@@ -209,11 +213,10 @@ export const useChat = create<ChatState>((set, get) => ({
               }
               set({
                 status: complete ? "done" : "error",
-                retry: complete ? null : retry,
                 partial: !complete || env.partial === true || missed || env.tool_trace.some(t => t.ok === false),
-                error: complete ? null : env.stop_reason === "max_iterations"
+                ...(complete ? {retry:null, error:null} : failed(retry, env.stop_reason === "max_iterations"
                   ? "Ответ неполный. Достигнут лимит времени или шагов."
-                  : "Ответ неполный. Не удалось завершить запрос.",
+                  : "Ответ неполный. Не удалось завершить запрос.")),
                 answer: env.answer_md,
                 tables: env.tables,
                 toolTrace: env.tool_trace,
@@ -231,7 +234,7 @@ export const useChat = create<ChatState>((set, get) => ({
     } catch {
       if (controller === request) {
         set({ status: "error", answer: "", tables: [], trace: [], toolTrace: [],
-              error: request.signal.aborted ? "Истекло время ожидания." : "Ответ прерван. Повторите запрос." });
+              ...failed(retry, request.signal.aborted ? "Истекло время ожидания." : "Ответ прерван.") });
       }
     } finally {
       clearTimeout(timer);
