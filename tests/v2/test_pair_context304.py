@@ -118,3 +118,22 @@ def test_empty_selected_branch_cannot_recover_an_unrelated_pair():
     assert not history_rows
     p = t.resolve(B)
     assert not p or "author_pair" not in p.entities.raw_misc
+
+
+def test_catalogue_resolution_is_symmetric_even_with_initials(monkeypatch):
+    from types import SimpleNamespace
+    from scripts.v2.entity_resolver_v6 import main
+    from scripts.v2.entity_resolver_v6.types import Decision
+    from scripts.v2.planner.entities import extract
+
+    def resolve(q, key, selector):
+        person = next(n for n in NAMES if n.startswith(selector[1:]))
+        return SimpleNamespace(decision=Decision.RESOLVED, resolved=SimpleNamespace(key="^" + person))
+
+    monkeypatch.setattr(main, "resolve_v6_for_alias", resolve)
+    monkeypatch.setattr(prominence, "get_prominence_index", lambda: {
+        "by_canonical": dict.fromkeys([*NAMES, "Poe, Clarence Hamilton"])})
+    for q, names in ((A, NAMES), ("сравни Лавкрафта и По по стилю", NAMES[::-1])):
+        e = extract(q)
+        assert [e.author_regex, *e.multi_author_regex] == [research._literal_selector(n) for n in names]
+        assert research.recover_comparison_scope(q)["authors"] == names

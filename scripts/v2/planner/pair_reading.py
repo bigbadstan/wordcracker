@@ -11,7 +11,7 @@ _POOL = 3
 _READING = re.compile(
     r"\b(?:легче|проще|полегче|попроще|сложнее|труднее|тяжелее|лёгкие|легкие|простые|"
     r"читать|почитать|читается|читаются|чтени[яею]|читабельност[ьи]|сложност[ьи]|"
-    r"книг[ауие]?|произведения|подойд[её]т|подойдут|осилю|с кого начать|с чего начать|"
+    r"книг[ауие]?|произведения|подойд[её]т|подойдут|осилю|с (?:кого|чего) (?:бы )?(?:лучше )?начать|"
     r"easier|easiest|simpler|harder|more difficult|read|reading|readable|readability|"
     r"difficulty|books?|cefr|flesch|start with)\b", re.I)
 # Match the complete request after removing the two known names, levels and
@@ -23,9 +23,11 @@ _WORDS = frozenset("""
     обоим каждого каждому каждый автор автора авторов авторам писатель писателя писателей
     кто кого кому что чего какой какая какие какую каков чей чьи первых первые
     как я лучше начать начинать стоит больше доступнее всё все указанием пишет пишут
+    язык текст тексты читать ли бы ты ну тогда всё-таки посоветуешь посоветовал посоветовала
     укажи сравни сравнить подходит уровни уровне уровней уровень уровня уровнями
     уровнем уровню языка английского английском языке мой моего моём моем по-английски
     пример примеры примера примеров двоих
+    language prose writing you could tell
     who whom which what whose is are would should can do does i my me for with at in of
     if it am have be examples example
     a an and or vs versus the to this these those their them both all now only

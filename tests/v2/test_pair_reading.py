@@ -61,6 +61,10 @@ def test_short_first_pool_does_not_shift_second_pool(monkeypatch):
 
 @pytest.mark.parametrize("question, count, level", [
     ("Кого легче читать?", None, None),
+    ("Ну а у кого из них язык попроще?", None, None),
+    ("Кого бы ты посоветовал для B2?", None, "B2"),
+    ("С кого лучше начать?", None, None),
+    ("Whose prose is easier to read?", None, None),
     ("Кто из них проще читается?", None, None),
     ("Чьи книги сложнее?", None, None),
     ("С кого лучше начать читать?", None, None),

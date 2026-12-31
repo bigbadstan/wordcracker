@@ -640,20 +640,29 @@ def _is_clean_token(t: str) -> bool:
     return len(t) >= 2 and any(c.isalpha() for c in t)
 
 
+_POS_MODEL = None
+_POS_LOCK = _threading.Lock()
+
+
 def _spacy_pos_tags(words: list[str]) -> dict:
-    """word -> POS tag (NOUN/VERB/ADJ/ADV/...). spaCy en_core_web_sm on CPU."""
-    try:
-        import spacy
-        nlp = spacy.load("en_core_web_sm", disable=["ner", "parser", "lemmatizer"])
-    except TimeoutError:
-        raise
-    except Exception:
-        return {w: "" for w in words}
-    out = {}
-    for w in words:
-        doc = nlp(w)
-        out[w] = doc[0].pos_ if len(doc) else ""
-    return out
+    """Tag independent words in batches, loading the CPU model once per worker."""
+    global _POS_MODEL
+    if not words:
+        return {}
+    # Author comparisons can tag hundreds of markers per side. Serialize
+    # access to the shared vocabulary, including concurrent cold starts.
+    with _POS_LOCK:
+        if _POS_MODEL is None:
+            try:
+                import spacy
+                _POS_MODEL = spacy.load("en_core_web_sm", disable=["ner", "parser", "lemmatizer"])
+            except TimeoutError:
+                raise
+            except Exception:
+                return {word: "" for word in words}
+        # One Doc per spelling preserves the isolated-word POS decision.
+        docs = _POS_MODEL.pipe(words, batch_size=128)
+        return {w: doc[0].pos_ if len(doc) else "" for w, doc in zip(words, docs, strict=True)}
 
 
 def warm_period_tokens(year_from: int | None = None,
