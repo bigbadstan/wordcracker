@@ -148,4 +148,27 @@ READING_CASES = {
          "How did the frequency of the word wind change?"),
         ("популярные слова XIX века", "частота слова wind в Dracula"),
     ),
+    # QA 3.0.4, WC-01. The target language selected Russian authors.
+    "translation_target": (
+        ("с переводом на русский", "переведи на английский язык", "с русским переводом",
+         "translate them into Russian", "with Russian translations"),
+        ("книги русских авторов", "на русском языке", "похоже на русский роман",
+         "compare Dickens to Russian authors", "Russian novels"),
+    ),
+    "book_study_words": (
+        ("Дай 5 полезных слов из этой книги для уровня B1",
+         "Дай 5 полезных слов из книги The Picture of Dorian Gray Оскара Уайльда",
+         "полезные слова из «Dracula»", "пять слов из романа Dracula",
+         "10 useful words from Dracula", "5 words from this book"),
+        ("топ-5 слов из книги Dracula", "5 самых частых слов из книги Dracula",
+         "фирменные слова из книги Dracula", "какие слова из книги устарели",
+         "Дай 5 книг Оскара Уайльда", "книги для B1"),
+    ),
+    # QA 3.0.4, WC-03. A list of metrics was read as a word search.
+    "word_mentions": (
+        ("вхождения слова fog", "упоминания fog", "occurrences of fog",
+         "найди упоминания битой посуды"),
+        ("с числом вхождений у автора и в корпусе", "число вхождений в корпусе",
+         "сколько вхождений и какой LogRatio"),
+    ),
 }

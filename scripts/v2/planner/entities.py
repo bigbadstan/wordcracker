@@ -18,7 +18,7 @@ from typing import Literal
 
 from scripts.v2.patterns.registry import (
     BOOK_COUNT_RE, BOOK_LANGUAGE_RE, BOOK_ORIGIN_RE, EXPLICIT_TEXT_LANGUAGE_RE, LANGUAGE_ONLY_RE,
-    WORD_NEIGHBOURS_RE, WORD_SENTENCE_RE,
+    WORD_NEIGHBOURS_RE, WORD_SENTENCE_RE, TRANSLATION_TARGET_RE,
 )
 
 
@@ -1300,6 +1300,7 @@ def _find_country(text: str) -> str | None:
     # hint too. Only discard it when the author has a separate origin.
     if BOOK_ORIGIN_RE.search(text):
         text = BOOK_LANGUAGE_RE.sub(" ", text)
+    text = TRANSLATION_TARGET_RE.sub(" ", text)
     s = LANGUAGE_ONLY_RE.sub(" ", EXPLICIT_TEXT_LANGUAGE_RE.sub(" ", text)).lower()
     for k, v in COUNTRY_ALIASES.items():
         # Cyrillic / non-ASCII stem → keep substring match (covers Russian

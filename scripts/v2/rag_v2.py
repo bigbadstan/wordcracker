@@ -1156,7 +1156,9 @@ def _stream_execution(plan, dag, report, request_budget, cancel_event, stream_re
                "total": len(ordered), "render_hint": dag.render_hint,
                "elapsed_s": round(report.elapsed_s, 2), "attempts": report.attempts}
     else:
-        joined = plan.intent == "book_readability_compare" and (plan.entities.raw_misc or {}).get("author_pair")
+        misc = plan.entities.raw_misc or {}
+        # A raw step table would contradict the joined or reordered result.
+        joined = plan.intent == "book_readability_compare" and misc.get("author_pair") or misc.get("_sort")
         yield {"event": "plan", "total": len(plan.steps),
                **({"_join_readability": True} if stream_render and joined else {}),
                "steps": [{"tool": s.tool, "args": _visible_args(s.args)} for s in plan.steps]}
@@ -1220,7 +1222,9 @@ def _dispatch_render(
                 raise ValueError("Unverified research result")
         exact = render_evidence(plan, results, question=question)
         if exact is not None:
-            return exact, {"deterministic": True, "view_type": "evidence"}
+            return exact, {"deterministic": True, "view_type": "evidence",
+                           "estimate": any(r.tool == "enrich_word" for r in results)
+                           and plan.intent in ("learning", "translate_word_list")}
     if plan.intent == "learning_books" and "reader" in plan.entities.raw_misc:
         # Fail closed. Never send a private ranking to a model on a missing
         # or invalid corpus response.

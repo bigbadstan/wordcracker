@@ -151,6 +151,38 @@ EXPLICIT_TEXT_LANGUAGE_RE = re.compile(
     r"(?P<es>испанском|spanish)|(?P<it>итальянском|italian))\b", re.I,
 )
 
+# The target of a translation is an output language. It never says where an
+# author comes from or which language the books are in.
+TRANSLATION_TARGET_RE = re.compile(
+    r"\bна\s+(?:русский|английский|французский|немецкий|испанский|итальянский)\b"
+    r"(?!\s+(?:роман|рассказ|манер|лад|стил|текст))(?:\s+язык\b)?|"
+    r"\b(?:русск|английск|французск|немецк|испанск|итальянск)\w+\s+перевод\w*|"
+    r"\b(?:in)?to\s+(?:russian|english|french|german|spanish|italian)\b"
+    r"(?!\s+(?:authors?|writers?|novels?|books?|literature|stories))|"
+    r"\b(?:russian|english|french|german|spanish|italian)\s+translations?\b", re.I,
+)
+# A number or a study adjective is required. Frequent, signature and archaic
+# words of a book are different analyses with their own tools.
+_STUDY_ADJ = (
+    r"(?:полезн|нужн|важн|интересн|нов|незнаком|сложн|трудн|учебн|английск)\w*"
+)
+_WORD_COUNT = r"(?:\d{1,3}|пару|несколько|три|четыре|пять|шесть|семь|восемь|девять|десять)"
+BOOK_STUDY_WORDS_RE = re.compile(
+    rf"(?<!топ-)(?<!топ )\b(?:{_WORD_COUNT}\s+(?:{_STUDY_ADJ}\s+){{0,2}}|(?:{_STUDY_ADJ}\s+){{1,2}})"
+    r"слов[ао]?\s+(?:(?:уровня\s+)?[abc][12]\s+)?из\s+"
+    r"(?:(?:книги|романа|повести|рассказа|этой|этого|данной|данного|не[её]|него)\b|[«\"“]|[a-z])|"
+    r"\b(?:\d{1,3}\s+)?(?:useful|important|interesting|new|difficult|unfamiliar)\s+words\s+from\b|"
+    r"\b\d{1,3}\s+words\s+from\s+(?:this|the)\s+(?:book|novel|story)\b", re.I,
+)
+# «число вхождений у автора» names a column of a table, not a word to look up.
+WORD_MENTIONS_RE = re.compile(
+    r"\bнайди\s+упоминани\w+|найди\s+(?:где\s+)?(?:говорится|описыва\w+)\s+(?:про|о|об)\s+|"
+    r"find\s+mentions?\s+of|\bупоминани\w+\s+\w+|"
+    r"\bвхождени\w+\s+(?!(?:у\s+(?:автора|него|не[её])|"
+    r"(?:в|во)\s+(?:вс[её]м\s+)?(?:корпусе|книге|тексте|романе)|и)\b)(?:слова\s+)?\w+|"
+    r"\bвстречаемост\w+\s+\w+|\b(?:mentions?|occurrences?)\s+of\s+\w+", re.I,
+)
+
 
 def conflicting_book_languages(text: str) -> bool:
     """Distinguish two exclusive language requirements from alternatives or origin."""
@@ -236,6 +268,9 @@ PATTERNS: dict[str, CompiledPattern] = {
             ("book_popularity", BOOK_POPULARITY_RE),
             ("book_count", BOOK_COUNT_RE),
             ("word_trend", WORD_TREND_RE),
+            ("translation_target", TRANSLATION_TARGET_RE),
+            ("book_study_words", BOOK_STUDY_WORDS_RE),
+            ("word_mentions", WORD_MENTIONS_RE),
         )
     },
     "canonical_format": CompiledPattern(

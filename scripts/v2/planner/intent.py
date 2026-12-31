@@ -22,6 +22,7 @@ from typing import Pattern
 from scripts.v2.patterns.registry import (
     BOOK_ORIGIN_RE, BOOK_POPULARITY_RE, BOOK_SIGNATURE_POS_RE, READING_LEVEL_RE, WORD_TREND_RE,
     WORD_NEIGHBOURS_RE, WORD_SENTENCE_RE, conflicting_book_languages,
+    BOOK_STUDY_WORDS_RE, WORD_MENTIONS_RE,
 )
 
 
@@ -1342,12 +1343,7 @@ RULES: list[tuple[Pattern[str], str, float]] = [
     # hybrid_search in plan when no author scope).
     # Sprint 20 — broadened to cover bare «упоминания X», «вхождения X»,
     # «occurrences of X», «mentions of X» without the «найди» trigger.
-    (_re(r"\bнайди\s+упоминани\w+|найди\s+(где\s+)?(говорится|описыва\w+)\s+"
-         r"(про|о|об)\s+|find\s+mentions?\s+of|"
-         r"\bупоминани\w+\s+\w+|\bвхождени\w+\s+(?:слова\s+)?\w+|"
-         r"\bвстречаемост\w+\s+\w+|"
-         r"\b(?:mentions?|occurrences?)\s+of\s+\w+"),
-     "word_contexts", 0.9),
+    (WORD_MENTIONS_RE, "word_contexts", 0.9),
     (_re(r"у\s+разных\s+авторов\b.{0,40}\bобъясни\s+оттенки"),
      "word_contexts", 0.95),
     (_re(r"в\s+необычных\s+контекстах|обычными\s+сейчас\b.{0,40}\bконтекст"),
@@ -1726,7 +1722,15 @@ def classify(text: str) -> IntentMatch:
     # with or without quotes. Its builder prefers the book if present.
     if best and best.label == "book_vocab" and _FREQUENT_WORDS.search(s):
         return IntentMatch("author_top_words", 0.95, _FREQUENT_WORDS.pattern)
+    # «5 слов из книги X для B1» asks for words. A book title, an author or a
+    # level in the same sentence is the scope, not a request for more books.
+    if (best is None or best.label in _BOOK_LISTS) and BOOK_STUDY_WORDS_RE.search(s):
+        return IntentMatch("learning", 0.95, BOOK_STUDY_WORDS_RE.pattern)
     return best or IntentMatch("clarify", 0.0)
+
+
+_BOOK_LISTS = frozenset({"learning_books", "book_recommendation", "author_lookup",
+                         "book_lookup", "top_authors_books"})
 
 
 def all_intents() -> set[str]:

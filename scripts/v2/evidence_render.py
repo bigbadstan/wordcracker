@@ -249,6 +249,30 @@ def _keyness(plan: QueryPlan, results: list[ToolResult], ru: bool) -> str | None
     return _format_keyness(sections, ru)
 
 
+def _sorted_words(plan: QueryPlan, results: list[ToolResult], ru: bool) -> str:
+    """The same rows and values in the requested order."""
+    from scripts.v2.planner.word_lists import sorted_result
+    result, = results
+    spec = plan.entities.raw_misc["_sort"]
+    ordered = sorted_result(plan, result)
+    heading, _, table, *notes = _single(ordered, ru)
+    book = result.tool == "affinity_by_book"
+    column = {
+        "log_ratio": "LogRatio", "g2": "G²", "rel_freq": "rel_freq",
+        "corpus_count": "числу вхождений в корпусе" if ru else "corpus count",
+        "scope_count": (("числу вхождений в книге" if book else "числу вхождений у автора") if ru else
+                        ("count in the book" if book else "count by the author")),
+        "word": "алфавиту" if ru else "word",
+    }[spec["by"]]
+    if ru:
+        order = "по убыванию" if spec["desc"] else "по возрастанию"
+        note = (f"Сортировка по {column}" + (", " + order if spec["by"] != "word" else
+                ", в обратном порядке" if spec["desc"] else "") + ". Набор слов и значения прежние.")
+    else:
+        note = f"Sorted by {column}, {'descending' if spec['desc'] else 'ascending'}. The words and values are unchanged."
+    return _format_keyness([heading, note, table, *notes], ru)
+
+
 def _format_keyness(sections: list[str], ru: bool) -> str:
     if any(s.startswith("|") for s in sections):
         sections.append(
@@ -1011,6 +1035,14 @@ def render_evidence(plan: QueryPlan, results: list[ToolResult], *,
     if (plan.intent == "corpus_meta" and len(plan.steps) == 1
             and plan.steps[0].tool == "corpus_overview" and plan.steps[0].args.get("count_only") is True):
         return _book_count(results, ru)
+    if (plan.entities.raw_misc or {}).get("_sort"):
+        try:
+            return _sorted_words(plan, results, ru)
+        except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+            return ("Не удалось заново получить строки этой таблицы, поэтому порядок не изменён. "
+                    "Повторите исходный запрос и отсортируйте новый результат." if ru else
+                    "The rows of this table are no longer available, so the order is unchanged. "
+                    "Repeat the original request and sort the new result.")
     if len(plan.steps) == 1 and plan.steps[0].tool in {"word_usage_reference", "word_freq_timelines"}:
         step = plan.steps[0]
         try:
@@ -1029,6 +1061,9 @@ def render_evidence(plan: QueryPlan, results: list[ToolResult], *,
             return ("Не удалось проверить частоты для всего списка. Данных для вывода недостаточно."
                     if ru else "Unable to verify frequencies for the full list. Insufficient evidence.")
     try:
+        if plan.intent in {"learning", "translate_word_list"}:
+            from scripts.v2.word_list_evidence import render_words
+            return render_words(plan, results, ru)
         if (len(plan.steps) == len(results) == 1 and plan.steps[0].tool == "top_ngrams_by_book"):
             return _most_frequent(plan, results[0], ru)
         if plan.intent in {"word_timeline", "period_vocab"} and len(plan.steps) == len(results) == 1:

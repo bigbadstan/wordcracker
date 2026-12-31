@@ -176,7 +176,8 @@ def stream_answer(question: str, data_only: bool = False,
                 if personal or joined:
                     saved = (ev.get("research") or {}).get("result") or {}
                     for table in saved.get("tables", []):
-                        if table.get("tool") in {"reader_books", "author_readability"}:
+                        if table.get("tool") in {"reader_books", "author_readability",
+                                                 "affinity_by_author", "affinity_by_book"}:
                             tables.append(table)
                             yield _ev("table", table)
                 yield _ev("done", _envelope(ev))

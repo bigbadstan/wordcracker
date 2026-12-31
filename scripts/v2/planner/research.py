@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 
 from scripts.v2.table_extract import extract_tables
 from scripts.v2.lexeme import WORD as _TOKEN
+from scripts.v2.word_list_evidence import word_table
 from . import history
 from . import followups as edits
 from .builders._common import PlanStep, QueryPlan
@@ -266,6 +267,17 @@ def _scope(plan: QueryPlan, results=()) -> dict:
     if label in {"book_about", "book_examples", "book_editions", "book_lookup", "book_readability"}:
         from .book_dialogue import book_scope
         return book_scope(plan, results)
+    if label == "learning":
+        # The list stays tied to its edition, so examples and further
+        # questions use the same text.
+        if not e.book_id or not re.fullmatch(_STRING_FIELDS["book_id"], e.book_id):
+            return {}
+        scope = {"intent": "book_lookup", "book_id": e.book_id}
+        if e.book_title and re.fullmatch(_STRING_FIELDS["book_title"], e.book_title):
+            scope["book_title"] = e.book_title
+        if e.cefr:
+            scope["cefr"] = e.cefr
+        return scope
     if label == "book_readability_compare" and e.raw_misc.get("author_pair"):
         pair = {"intent": "author_compare", "authors": list(e.raw_misc["author_pair"]), "reading": True}
         if e.cefr:
@@ -582,6 +594,13 @@ class Turn:
                 self.action = "edit"
                 return plan
         if self.action == "query":
+            from .word_lists import book_words_plan, sort_plan
+            plan = (sort_plan(question, words, _read_scope(source.get("scope", {})))
+                    or book_words_plan(question, source.get("scope", {})))
+            if plan:
+                self.action = "edit"
+                return plan
+        if self.action == "query":
             command = _natural(question, bool(words))
             if command:
                 self.action, self.params = command
@@ -662,6 +681,16 @@ class Turn:
             from scripts.v2.reader_evidence import reader_table
             ranked = reader_table(plan, results)
             tables = [ranked] if ranked else []
+        elif plan.entities.raw_misc.get("_sort"):
+            from .word_lists import sorted_result
+            try:
+                tables = [t for r in results for t in extract_tables(r.tool, sorted_result(plan, r).data)]
+            except (AttributeError, KeyError, TypeError, ValueError):
+                # The answer says that the rows are unavailable. Keep the
+                # branch on its source instead of saving a different list.
+                return {"version": 1, "result": None, "keep": True}
+        elif (joined := word_table(plan, results)) is not None:
+            tables = [joined]
         else:
             tables = [table for r in results if r.ok for table in extract_tables(r.tool, r.data)]
         words = _table_words(tables)
