@@ -65,7 +65,7 @@
 
   const validAuthor = name => typeof name === "string" && name.length <= 96 &&
     /^[\p{L} .,'’\-]+$/u.test(name) && /\p{L}/u.test(name);
-  function author(scope) {
+  function formAuthor(scope) {
     return [scope?.author_name, scope?.author_label].find(validAuthor)?.trim() || "";
   }
 
@@ -75,8 +75,9 @@
     if (labels[item.action]) tags.push(labels[item.action]);
     if (item.action === "reader") tags.push("По профилю");
     if (item.kind === "collection") tags.push("Подборка");
-    const name = author(s);
-    if (name) tags.push(name);
+    // Literal catalogue names may contain parentheses disallowed in the search form.
+    if (s.intent === "author_compare" && Array.isArray(s.authors)) tags.push(...s.authors);
+    else if (s.author_name || s.author_label) tags.push(s.author_name || s.author_label);
     if (s.book_title || s.book_id) tags.push([s.book_title, s.book_id].filter(Boolean).join(" · "));
     if (s.word) tags.push(s.word);
     if (Array.isArray(s.pos_filter)) tags.push(...s.pos_filter.map(p => parts[p] || p));
@@ -707,7 +708,7 @@
         first.maxLength = 96;
         second.maxLength = examples ? 10 : 96;
         if (examples && item.scope?.book_id) second.value = item.scope.book_id;
-        else first.value = author(item.scope);
+        else first.value = formAuthor(item.scope);
         submitButton(f, examples ? "Показать" : "Сравнить");
         if (examples) body.append(node("p", null, "Оставьте оба поля пустыми для поиска по всему корпусу."));
       });

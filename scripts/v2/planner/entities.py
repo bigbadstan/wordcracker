@@ -1741,6 +1741,27 @@ def extract(text: str) -> Entities:
             except Exception:
                 author_clarify_candidates = []
 
+    if len(author_hits) == 2 and not (book_id or book_title):
+        # Apply the same catalogue decision to the second author. A surname
+        # alone may select a different person when the user swaps the order.
+        try:
+            from scripts.v2.entity_resolver_v6.main import resolve_v6_for_alias
+            from scripts.v2.entity_resolver_v6.types import Decision
+            other = resolve_v6_for_alias(text, *author_hits[1])
+            if other.decision == Decision.RESOLVED and other.resolved is not None:
+                multi = [other.resolved.key]
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception("Could not refine the second comparison author")
+        # Resolved PG names use literal initials and parenthetical expansions.
+        # Never interpret those as wildcards or capture groups.
+        def literal_name(selector):
+            if selector and re.fullmatch(r"\^[\w ’'-]+, [\w .’'-]+(?: \([\w .’'-]+\))?\$?", selector):
+                return re.sub(r"([().])", r"\\\1", selector)
+            return selector
+        primary_regex_override = literal_name(primary_regex_override)
+        multi = [literal_name(multi[0])]
+
     levels = normalize_cefr(text)
     cefr_match = _LEVEL_RE.search(levels)
     return Entities(

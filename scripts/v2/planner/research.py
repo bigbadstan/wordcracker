@@ -63,6 +63,25 @@ def _read_scope(scope: dict) -> tuple[str, Entities] | None:
         return None
     fields = dict(scope)
     label = fields.pop("intent", "")
+    if label == "author_compare":
+        # A comparison is an ordered subject in its own right. It must never
+        # enter the generic single-author path with a missing author filter.
+        names = fields.get("authors")
+        _require(isinstance(names, list) and len(names) == 2 and all(_rank_name(n) and n.strip() == n for n in names)
+                 and names[0].casefold() != names[1].casefold())
+        _require(set(fields) <= {"authors", "top_n", "cefr", "reading", "pos_filter"})
+        if "reading" in fields:
+            _require(fields["reading"] is True and "pos_filter" not in fields)
+        if "cefr" in fields:
+            _require(fields.get("reading") and isinstance(fields["cefr"], str)
+                     and re.fullmatch(_STRING_FIELDS["cefr"], fields["cefr"]))
+        if "top_n" in fields:
+            _require(type(fields["top_n"]) is int and 1 <= fields["top_n"] <= (3 if fields.get("reading") else 200))
+        if "pos_filter" in fields:
+            tags = fields["pos_filter"]
+            _require(isinstance(tags, list) and 1 <= len(tags) <= 8 and all(
+                isinstance(t, str) and re.fullmatch(r"[A-Z]{2,8}", t) for t in tags))
+        return None
     _require(isinstance(label, str) and label in _EDITABLE | {"word_timeline"})
     entity = Entities()
     if "neighbors" in fields:
@@ -169,9 +188,80 @@ def recover_style_scope(question: str) -> dict:
         return {}
 
 
+def _selector_text(selector):
+    return re.sub(r"\\([ ().'-])", r"\1", selector.removeprefix("^").removesuffix("$"))
+
+
+def canonical_pair(e: Entities) -> list[str] | None:
+    """Resolve two selectors without interpreting a generated answer or guessing namesakes."""
+    if (not e.author_regex or len(e.multi_author_regex) != 1 or e.book_id or e.book_title
+            or e.multi_book_ids or e.multi_book_titles or e.author_clarify_candidates):
+        return None
+    from scripts.v2.entity_resolver_v6.prominence import get_prominence_index
+    index = get_prominence_index().get("by_canonical", {})
+    names = []
+    for rx in (e.author_regex, *e.multi_author_regex):
+        prefix = _selector_text(rx)
+        if not _rank_name(prefix):
+            return None
+        if prefix in index or rx.endswith("$"):
+            names.append(prefix)
+        else:
+            matched = [n for n in index if n.startswith(prefix)]
+            if len(matched) != 1 or not _rank_name(matched[0]):
+                return None
+            names.append(matched[0])
+    return names if names[0].casefold() != names[1].casefold() else None
+
+
+def _comparison_scope(e, results=()):
+    if len(e.multi_author_regex) != 1 or not e.author_regex or e.book_id or e.book_title:
+        return {}
+    names = []
+    probes = [r for r in results if r.tool == "author_metadata"]
+    if probes:
+        if len(probes) != 2:
+            return {}
+        for r, rx in zip(probes, (e.author_regex, *e.multi_author_regex)):
+            matched = r.data.get("authors_matched") if r.ok and isinstance(r.data, dict) else None
+            if (not isinstance(matched, list) or len(matched) != 1 or not _rank_name(matched[0])
+                    or r.query.get("author_regex") != rx or not matched[0].startswith(_selector_text(rx))):
+                return {}
+            names.append(matched[0])
+    else:
+        names = canonical_pair(e)
+    if not names or names[0].casefold() == names[1].casefold():
+        return {}
+    scope = {"intent": "author_compare", "authors": names}
+    if e.pos_filter:
+        scope["pos_filter"] = list(e.pos_filter)
+    if e.top_n and 1 <= e.top_n <= 200:
+        scope["top_n"] = e.top_n
+    return scope
+
+
+def recover_comparison_scope(question: str) -> dict:
+    """Use only the selected pre-3.0.4 question. No global transcript scan."""
+    if not isinstance(question, str) or not 1 <= len(question) <= 512:
+        return {}
+    from .intent import classify
+    if classify(question).label != "author_compare":
+        return {}
+    return _comparison_scope(edits.extract(question))
+
+
 def _scope(plan: QueryPlan, results=()) -> dict:
     label = "author_top_words" if plan.intent == "book_top_words" else plan.intent
     e = plan.entities
+    if label == "book_readability_compare" and e.raw_misc.get("author_pair"):
+        pair = {"intent": "author_compare", "authors": list(e.raw_misc["author_pair"]), "reading": True}
+        if e.cefr:
+            pair["cefr"] = e.cefr
+        if e.top_n:
+            pair["top_n"] = e.top_n
+        return pair
+    if label in {"author_compare", "author_vocab"} and e.multi_author_regex:
+        return _comparison_scope(e, results)
     if label == "author_closest":
         if e.multi_author_regex or len(results) != 1:
             return {}
@@ -338,7 +428,12 @@ def validate(context):
     source = context.get("source")
     selected = _word_list(context.get("selected", []))
     if source is not None:
-        _require(isinstance(source, dict) and set(source) == {"id", "words", "scope"})
+        _require(isinstance(source, dict) and {"id", "words", "scope"} <= set(source)
+                 <= {"id", "words", "scope", "compare_question"})
+        if "compare_question" in source:
+            q = source["compare_question"]
+            _require(isinstance(q, str) and 1 <= len(q) <= 512 and q.strip()
+                     and source["scope"] == {} and "action" not in context)
         _require(isinstance(source["id"], str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", source["id"]))
         _read_scope(source["scope"])
         _require(set(selected) <= set(_word_list(source["words"])))
@@ -419,7 +514,11 @@ class Turn:
     @classmethod
     def read(cls, context: dict):
         validate(context)
-        return cls(context.get("source"), context.get("selected", []),
+        source = context.get("source")
+        if source and "compare_question" in source:
+            source = dict(source)
+            source["scope"] = recover_comparison_scope(source.pop("compare_question"))
+        return cls(source, context.get("selected", []),
                    context.get("action", "query"), context.get("params", {}))
 
     def resolve(self, question: str) -> QueryPlan | None:
@@ -429,6 +528,11 @@ class Turn:
         pool = source.get("words", [])
         selected = set(self.selected)
         words = [w for w in pool if not selected or w in selected]
+        if self.action == "query" and source.get("scope", {}).get("intent") == "author_compare":
+            from .pair_context import continue_pair
+            if plan := continue_pair(question, source["scope"]):
+                self.action = "edit"
+                return plan
         if self.action == "query":
             command = _natural(question, bool(words))
             if command:
@@ -502,7 +606,11 @@ class Turn:
     def finish(self, plan: QueryPlan, results, partial: bool) -> dict:
         if partial:
             return {"version": 1, "result": None, "keep": True}
-        if self.action == "reader":
+        if plan.intent == "book_readability_compare" and plan.entities.raw_misc.get("author_pair"):
+            from scripts.v2.pair_evidence import pair_table
+            joined = pair_table(plan, results)
+            tables = [joined] if joined else []
+        elif self.action == "reader":
             from scripts.v2.reader_evidence import reader_table
             ranked = reader_table(plan, results)
             tables = [ranked] if ranked else []

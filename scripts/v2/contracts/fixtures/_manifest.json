@@ -43,11 +43,11 @@
       "v1_qualname": "scripts.learning_tools.learning_words"
     },
     {
-      "elapsed_s": 0.272,
+      "elapsed_s": 3.407,
       "path": "v2/contracts/fixtures/scripts.rag_tools.affinity_by_author.json",
       "size_bytes": 1290,
       "status": "ok",
-      "v1_fingerprint": "98d72e773016",
+      "v1_fingerprint": "e0805a45bb6d",
       "v1_qualname": "scripts.rag_tools.affinity_by_author"
     },
     {
@@ -187,19 +187,19 @@
       "v1_qualname": "scripts.rag_tools.top_books_by_recency"
     },
     {
-      "elapsed_s": 2.15,
+      "elapsed_s": 4.427,
       "path": "v2/contracts/fixtures/scripts.rag_tools.top_ngrams_by_author.json",
       "size_bytes": 1361,
       "status": "ok",
-      "v1_fingerprint": "5953e0bcb137",
+      "v1_fingerprint": "26d016195a5d",
       "v1_qualname": "scripts.rag_tools.top_ngrams_by_author"
     },
     {
-      "elapsed_s": 0.141,
+      "elapsed_s": 0.161,
       "path": "v2/contracts/fixtures/scripts.rag_tools.top_ngrams_by_book.json",
       "size_bytes": 1238,
       "status": "ok",
-      "v1_fingerprint": "e815bea4c0e8",
+      "v1_fingerprint": "292c0694b57f",
       "v1_qualname": "scripts.rag_tools.top_ngrams_by_book"
     },
     {

@@ -29,6 +29,11 @@ def _label(value: str) -> str:
 
 
 def _author(regex: str) -> str:
+    if regex.startswith("^") and (regex.endswith("$") or "\\" in regex):
+        from scripts.v2.planner.research import _literal_selector, _rank_name, _selector_text
+        literal = _selector_text(regex)
+        if _rank_name(literal) and _literal_selector(literal) == regex.removesuffix("$"):
+            return _label(literal)
     name = regex.removeprefix("^").removesuffix("$").rstrip(",")
     if any(c in name for c in "()[]{}+?*|^$"):
         raise ValueError("complex author selector")
@@ -960,6 +965,10 @@ def render_evidence(plan: QueryPlan, results: list[ToolResult], *,
                     question: str = "") -> str | None:
     """Return None for unsupported plans and contracts, retaining the normal renderer."""
     text = question or (plan.entities.raw_misc or {}).get("raw_text")
+    if plan.intent == "book_readability_compare" and (plan.entities.raw_misc or {}).get("author_pair"):
+        from scripts.v2.pair_evidence import render_pair
+        ru = any("а" <= c <= "я" or c == "ё" for c in (text or "").lower())
+        return render_pair(plan, results, ru)
     if plan.intent == "learning_books" and "reader" in (plan.entities.raw_misc or {}):
         # Personal requests never fall through to a generic recommendation.
         ru = any("а" <= c <= "я" or c == "ё" for c in (text or "").lower())

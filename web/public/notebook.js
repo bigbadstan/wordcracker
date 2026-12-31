@@ -139,7 +139,23 @@
     word_timeline:"История языка", word_usage_reference:"Современная лексика",
     book_archaic:"Архаизмы", author_metadata:"Биографии", word_collocates:"Сочетаемость"
   };
-  function authorInfo(scope) {
+  function isAuthorComparison(item) {
+    // Older notebooks kept the intent on the item but saved an empty scope.
+    return item?.intent === "author_compare" || item?.scope.intent === "author_compare";
+  }
+  function legacyReadingFollowup(item, question) {
+    // Only the server can resolve catalogue names from a pre-3.0.4 question.
+    // Never retransmit it for ordinary queries or once we have a saved scope.
+    if (!question || item?.intent !== "author_compare" || item.action !== "query" ||
+        Object.keys(item.scope).length || !item.question.trim() ||
+        Array.from(item.question).length > 512 || item.question.trim() === question.trim()) return false;
+    const tokens = question.toLowerCase().match(/[\p{L}\d]+/gu) || [];
+    if (tokens.some(t => /^(?:сравни|слов|лексик|перев|частот|цитат|compare|word|vocab|translat|quot|frequen|pg\d)/u.test(t))) return false;
+    return tokens.some(t => /^(?:книг[аиуе]?|роман[ыа]?|рассказ(?:ы|ов)?|(?:по|про)?читать|чтени[еяю]|читается|легче|проще|осилю|подойд[еёу]т|[abcавс][12]|books?|novels?|stories|read(?:ing)?|easier|readability|suitable)$/u.test(t));
+  }
+  function authorInfo(item) {
+    if (!item || isAuthorComparison(item)) return null;
+    const {scope} = item;
     const valid = s => typeof s === "string" && s.length <= 100 && /\p{L}/u.test(s)
       && /^[\p{L}\p{N}_ .(),’'-]+$/u.test(s);
     const author = {};
@@ -185,7 +201,7 @@
       results++;
       if (!inferredLevel) inferredLevel = requestedLevel(item);
       const prev = byId.get(item.parent_id);
-      const author = authorInfo(s), prior = prev && authorInfo(prev.scope);
+      const author = authorInfo(item), prior = authorInfo(prev);
       if (author && (!prev || prior?.name !== author.name)) {
         const key = author.name.toLowerCase();
         const entry = interests.get(key) || {...author,count:0};
@@ -236,6 +252,9 @@
     const explicit = /^(?:(?:(?:подбери|посоветуй|порекомендуй|покажи|дай)(?: мне)? (?:книги|книгу|что почитать|подборку)|что (?:мне )?почитать|книги) (?:по (?:моему )?профилю|для меня)|(?:recommend books (?:for me|based on my profile)|my reading recommendations|подборка по профилю))$/u;
     const personal = /^(?:что (?:мне )?почитать(?: дальше)?|(?:посоветуй|порекомендуй|подбери) мне (?:книгу|книги)|what should i read(?: next)?)$/u;
     const direct = explicit.test(q);
+    // A request about this pair stays on its branch, even with a preferred
+    // author and level in the reader profile. Explicit profile requests win.
+    if (!direct && isAuthorComparison(active)) return null;
     const branch = active?.action === "reader" && active.scope?.intent === "learning_books";
     const change = branch &&
       q.match(/^(?:(?:а|на|для|теперь|если|у меня|уровень|уровня|now|at|for|level|what about) )*([abcавс][12])$/u);
@@ -257,8 +276,8 @@
       return {version:1,source:null,action:"reader",params:{reason:profile.enabled ? "level" : "disabled"}};
     }
     // A branch explicitly opened for all authors has no default author.
-    const author = edit ? authorInfo(active.scope) :
-      (!direct && active && authorInfo(active.scope)) || profile.authors[0];
+    const author = edit ? authorInfo(active) :
+      (!direct && authorInfo(active)) || profile.authors[0];
     const source = edit ? {id:active.id,scope:copyScope(active.scope),words:[]} : null;
     const operation = profileOperation(profile,author,level);
     if (edit) operation.params.followup = true;
@@ -613,6 +632,7 @@
         const personal = !operation && readerContext(state,question,item);
         if (personal) return personal;
         const source = item ? {id: item.id, words: [...item.words], scope: copyScope(item.scope)} : null;
+        if (!operation && legacyReadingFollowup(item, question)) source.compare_question = item.question;
         return {version: 1, source, selected: [...state.selected]};
       },
       commit(research, question, answer_md, tables) {
