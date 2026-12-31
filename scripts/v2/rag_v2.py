@@ -1156,7 +1156,9 @@ def _stream_execution(plan, dag, report, request_budget, cancel_event, stream_re
                "total": len(ordered), "render_hint": dag.render_hint,
                "elapsed_s": round(report.elapsed_s, 2), "attempts": report.attempts}
     else:
+        joined = plan.intent == "book_readability_compare" and (plan.entities.raw_misc or {}).get("author_pair")
         yield {"event": "plan", "total": len(plan.steps),
+               **({"_join_readability": True} if stream_render and joined else {}),
                "steps": [{"tool": s.tool, "args": _visible_args(s.args)} for s in plan.steps]}
     for event in router_mod.iter_execution(
             dag or plan, budget=request_budget, cancel_event=cancel_event):
@@ -1346,6 +1348,12 @@ def _plan_turn(question, history, turn, _v5_env, cancel_event=None) -> _Planned:
     dag = None
     local_plan = (turn.resolve(question) if turn is not None else
                   history_mod.local_followup_plan(question, history))
+    direct_entities = None
+    if local_plan is None and (turn is None or turn.action == "query"):
+        from .planner.pair_reading import direct_pair_plan, may_compare_reading
+        if may_compare_reading(question):
+            direct_entities = ent_mod.extract(question)
+            local_plan = direct_pair_plan(question, direct_entities)
     correction = None if local_plan else history_mod.scope_correction(question, history)
     if local_plan is not None:
         plan = local_plan
@@ -1442,7 +1450,7 @@ def _plan_turn(question, history, turn, _v5_env, cancel_event=None) -> _Planned:
         pass
     else:
         intent = int_mod.classify(question)
-        entities = ent_mod.extract(question)
+        entities = direct_entities or ent_mod.extract(question)
         # Multi-turn backfill: «приведи примеры такого», «эти слова», «у этого
         # автора» reuse the last turn's author/book/word so the planner doesn't
         # clarify on every follow-up.
@@ -1569,6 +1577,9 @@ def _plan_turn(question, history, turn, _v5_env, cancel_event=None) -> _Planned:
 
 
 def _checkpoint(turn, plan, results, partial):
+    if turn is None and plan.intent == "book_readability_compare" and (plan.entities.raw_misc or {}).get("author_pair"):
+        # Legacy web queries need the same joined table as notebook clients.
+        turn = Turn()
     if turn is None:
         return {}
     return {"research": turn.finish(plan, results, partial)}

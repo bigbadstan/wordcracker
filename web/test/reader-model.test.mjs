@@ -33,6 +33,67 @@ test("reader derives interests without promoting a recommendation or a neighbor 
   assert.equal(m.context("Что мне почитать?").params.author_name,d.author_name);
   assert.equal(m.context("Книги Уайльда на B2").params,undefined);
 });
+test("reading after a comparison follows the selected pair unless the reader explicitly asks for the profile",()=>{
+  const {model:m,load} = create();
+  add(m,"d",{...d,intent:"author_closest"},"Doyle");
+  m.setReader({level:"B1"});
+  m.markKnown(["ghost"],true);
+  const pair={intent:"author_compare",authors:["Poe, Edgar Allan","Lovecraft, H. P. (Howard Phillips)"]};
+  add(m,"pair",pair,"Сравни По и Лавкрафта");
+  const books={...pair,reading:true,cefr:"B2",top_n:3};
+  add(m,"books",books,"А какие три книги на B2?",{intent:"book_readability_compare",parent_id:"pair",action:"edit"});
+  const restored=load();
+  assert.deepEqual(plain(restored.reader().authors),[{...d,name:d.author_name,count:1}]);
+  for (const [id,scope] of [["books",books],["pair",pair],["books",books]]) {
+    restored.activate(id);
+    for (const q of ["Что мне почитать?", "Что мне почитать дальше?", "What should I read next?", "А у второго?"]) {
+      const ctx=restored.context(q);
+      assert.deepEqual(plain(ctx),{version:1,source:{id,scope,words:[]},selected:[]},q);
+      ctx.source.scope.authors.reverse(); // The request must not mutate the saved order.
+    }
+    const personal=restored.context("Что мне почитать по моему профилю?");
+    assert.equal(personal.source,null);
+    assert.equal(personal.action,"reader");
+    assert.equal(personal.params.author_name,d.author_name);
+    assert.equal(personal.params.cefr,"B1");
+    assert.deepEqual(plain(personal.params.known),["ghost"]);
+  }
+  restored.activate("d");
+  assert.equal(restored.context("Что мне почитать?").params.author_name,d.author_name);
+});
+test("a selected 3.0.3 comparison lends only its original question to a reading follow-up",()=>{
+  const {model:m,load} = create();
+  const original="сравни По и Лавкрафта по стилю";
+  const followup="а кого легче читать? и покажи пару книг с уровнем чтения";
+  const old={intent:"author_compare"};
+  add(m,"old",{},original,old);
+  add(m,"other",{},"сравни Дойла и Стивенсона",old);
+  add(m,"edit",{},"А вторую пару?",{...old,action:"edit",parent_id:"old"});
+  add(m,"long",{},original.repeat(20),old);
+  add(m,"doyle",{...d,intent:"author_closest"},"Doyle");
+  m.setReader({level:"B2"});
+  const restored=load();
+  for (const id of ["doyle","edit","long",null]) {
+    restored.activate(id);
+    assert.equal(restored.context(followup).source?.compare_question,undefined);
+  }
+  restored.activate("old");
+  for (const q of [original,"Что значит shadow?", "Переведи слово read", "Какие слова уровня B2?",
+      "Покажи частотность слова books", "Сравни книги Твена и Уайльда", "Какой год рождения?", ""]) {
+    assert.equal(restored.context(q).source.compare_question,undefined,q);
+  }
+  assert.equal(restored.context(followup,{action:"usage"}).source.compare_question,undefined);
+  assert.equal(restored.context("Что мне почитать по профилю?").source,null);
+  for (const q of [followup,"что мне почитать?","что мне почитать дальше?","Who is easier to read?", "А на В2?"]) {
+    assert.deepEqual(plain(restored.context(q)),{version:1,selected:[],
+      source:{id:"old",scope:{},words:[],compare_question:original}},q);
+  }
+  restored.activate("other");
+  assert.equal(restored.context(followup).source.compare_question,"сравни Дойла и Стивенсона");
+  restored.activate("old");
+  assert.equal(load().context(followup).source.compare_question,original);
+  assert.deepEqual(plain(restored.get().items[0].scope),{});
+});
 test("reader word signals, durable manual controls and opt out",()=>{
   const {model:m,load} = create();
   add(m,"a",{intent:"author_vocab",...d},"Doyle",{kind:"words",words:["house","bright"]});

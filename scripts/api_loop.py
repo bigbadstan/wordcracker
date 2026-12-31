@@ -89,6 +89,7 @@ def stream_answer(question: str, data_only: bool = False,
     optional_miss = False
     budget_exceeded = False
     saw_answer = False
+    joined = False
     personal = (ask_kwargs.get("research") or {}).get("action") == "reader"
 
     def _envelope(event: dict) -> dict:
@@ -115,6 +116,8 @@ def stream_answer(question: str, data_only: bool = False,
     try:
         for ev in inner:
             kind = ev.get("event")
+            if kind == "plan" and ev.get("_join_readability"):
+                joined = True
             if kind in ("start", "thinking", "reasoning", "reasoning_content"):
                 continue
             if kind == "render_token":
@@ -144,9 +147,9 @@ def stream_answer(question: str, data_only: bool = False,
                            **{k: ev[k] for k in ("step_idx", "total") if k in ev},
                            "optional": ev.get("optional") is True})
                 tr = ev.get("_result")   # live ToolResult (stream_render=True)
-                # A reader request produces a single joined, re-ranked table.
+                # Personal recommendations and paired reading produce a joined table.
                 # Streaming the download pool first would contradict that order.
-                if tr is not None and ok and not personal:
+                if tr is not None and ok and not personal and not joined:
                     for table in extract_tables(tr.tool, tr.data):
                         tables.append(table)
                         yield _ev("table", table)
@@ -170,10 +173,10 @@ def stream_answer(question: str, data_only: bool = False,
                 if not saw_answer and not saw_error:
                     saw_error = True
                     yield _ev("error", {"message": "Ответ прерван.", "kind": "pipeline"})
-                if personal:
+                if personal or joined:
                     saved = (ev.get("research") or {}).get("result") or {}
                     for table in saved.get("tables", []):
-                        if table.get("tool") == "reader_books":
+                        if table.get("tool") in {"reader_books", "author_readability"}:
                             tables.append(table)
                             yield _ev("table", table)
                 yield _ev("done", _envelope(ev))

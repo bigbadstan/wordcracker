@@ -170,10 +170,10 @@ def _verify(credential, audience):
 
 
 def _restored_notebook(raw):
-    """Enrich old style comparisons in one owner's response, never in SQLite.
+    """Recover old author scopes in one owner's response, never in SQLite.
 
-    The legacy tables list neighbours, not the author being compared. Only
-    the original question of that exact result may identify its author.
+    Resolve the original question of this exact result. Neighbours, saved
+    tables and answers are not reliable evidence of the selected authors.
     """
     state = json.loads(raw) if raw else None
     items = state.get("items") if isinstance(state, dict) else None
@@ -181,7 +181,7 @@ def _restored_notebook(raw):
         return state
     candidates = [
         item for item in reversed(items) if isinstance(item, dict)
-        and item.get("intent") == "author_closest" and item.get("action") == "query"
+        and item.get("intent") in ("author_closest", "author_compare") and item.get("action") == "query"
         and item.get("kind") == "scope" and item.get("words") == []
         and item.get("scope", {}) == {} and isinstance(item.get("question"), str)
         and len(item["question"]) <= 512 and item["question"].strip()
@@ -194,36 +194,38 @@ def _restored_notebook(raw):
     if available <= 0:
         return state
     try:
-        from scripts.v2.planner.research import recover_style_scope, validate
+        from scripts.v2.planner.research import recover_comparison_scope, recover_style_scope, validate
     except ImportError:
         return state
 
-    # Prioritise the active branch, then newest results. Don't cache
-    # questions across accounts or do unbounded resolution at sign-in.
+    # Both resolvers share one request-local budget. Identical text can
+    # identify a single pivot in one card and a pair in another.
     candidates.sort(key=lambda item: item.get("id") != state.get("activeId"))
+    resolvers = {"author_closest": recover_style_scope, "author_compare": recover_comparison_scope}
     recovered = {}
     for item in candidates:
-        question = item["question"]
-        if question not in recovered:
+        key = item["intent"], item["question"]
+        if key not in recovered:
             if len(recovered) >= _STYLE_RECOVERY_LIMIT:
                 continue
-            recovered[question] = None
+            recovered[key] = None
             try:
-                scope = recover_style_scope(question)
-                if (not isinstance(scope, dict) or scope.get("intent") != "author_closest"
-                        or not scope.get("author_label")):
+                intent, question = key
+                scope = resolvers[intent](question)
+                if (not isinstance(scope, dict) or scope.get("intent") != intent
+                        or intent == "author_closest" and not scope.get("author_label")):
                     continue
                 size = len(_encoded(scope).encode())
                 if size > 8000:
                     continue
                 validate({"version": 1, "source": {"id": item["id"], "scope": scope, "words": []}})
-                recovered[question] = (scope, size)
+                recovered[key] = (scope, size)
             except Exception:
                 # Optional recovery must not make a saved notebook inaccessible.
                 continue
-        if recovered[question] is None:
+        if recovered[key] is None:
             continue
-        scope, size = recovered[question]
+        scope, size = recovered[key]
         growth = size - 2 if "scope" in item else size + len(',"scope":')
         if growth <= available:
             item["scope"] = scope
