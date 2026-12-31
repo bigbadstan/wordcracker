@@ -474,6 +474,91 @@ function addTrace(container, result, intent) {
   container.appendChild(det);
 }
 
+// Shared by a fresh answer and one restored from the notebook. `report` is
+// the feedback payload. Fields that were not saved stay null.
+function answerActions(badges, report) {
+  const copyBtn = document.createElement('button');
+  copyBtn.className = 'copy-btn'; copyBtn.type = 'button';
+  copyBtn.textContent = 'Копировать';
+  copyBtn.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(report.answer);
+      copyBtn.textContent = 'Скопировано';
+    } catch {
+      copyBtn.textContent = 'Не удалось скопировать';
+    }
+    setTimeout(() => copyBtn.textContent = 'Копировать', 1600);
+  };
+  badges.appendChild(copyBtn);
+
+  // Sprint 22+ — flags this assistant turn to /api/flag_bad_answer with an
+  // optional user note. Admin reviews at /admin/bad_answers.
+  const flagBtn = document.createElement('button');
+  flagBtn.className = 'flag-btn'; flagBtn.type = 'button';
+  flagBtn.textContent = 'Сообщить об ошибке';
+  flagBtn.title = 'Отправить вопрос и ответ администратору для проверки';
+  flagBtn.onclick = async () => {
+    const note = window.prompt(
+        'Администратор получит вопрос, ответ и детали запроса. При желании добавьте комментарий.',
+        '');
+    if (note === null) return;  // user cancelled
+    flagBtn.disabled = true;
+    flagBtn.textContent = '⏳ отправляю...';
+    try {
+      const r = await fetch('/api/flag_bad_answer', {
+        method: 'POST',
+        signal: WCAccount.signal,
+        headers: {'Content-Type': 'application/json', ...WCAccount.authHeaders()},
+        body: JSON.stringify({...report, user_note: note}),
+      });
+      WCAccount.check(r);
+      if (r.ok) {
+        const body = await r.json().catch(() => ({}));
+        flagBtn.textContent = '✓ записано (' + (body.id || 'ok') + ')';
+        flagBtn.classList.add('flag-btn-sent');
+      } else {
+        flagBtn.textContent = '✗ ошибка ' + r.status;
+        flagBtn.disabled = false;
+      }
+    } catch (err) {
+      flagBtn.textContent = '✗ сеть';
+      flagBtn.disabled = false;
+    }
+  };
+  badges.appendChild(flagBtn);
+}
+
+// The step log is not part of a saved result. Show what the record does hold
+// and say that the rest is gone, instead of dropping the section.
+function addSavedTrace(container, item) {
+  const det = document.createElement('details');
+  det.className = 'trace';
+  const title = document.createElement('summary');
+  title.textContent = 'Как получен ответ';
+  const meta = document.createElement('div');
+  meta.className = 'meta-row';
+  const sources = [...new Set((item?.tables || []).map(t => t.tool))];
+  meta.textContent = [item?.intent, sources.length ? 'Источники · ' + sources.join(', ') : ''].filter(Boolean).join(' · ');
+  const note = document.createElement('div');
+  note.className = 'meta-row';
+  note.textContent = 'Подробный ход расчёта не сохраняется после обновления страницы.' +
+    (sources.length ? ' Исходные таблицы открываются через «Ответ».' : '');
+  if (meta.textContent) det.append(title, meta, note);
+  else det.append(title, note);
+  container.appendChild(det);
+}
+
+function restoreAnswer(question, message, item) {
+  const div = render('assistant', message.content, null, message.partial);
+  const badges = document.createElement('div');
+  badges.className = 'badges';
+  answerActions(badges, {question, answer: message.content, intent: item?.intent ?? null,
+    intent_confidence: null, tool_calls: [], elapsed_sec: null, render_meta: null,
+    critic_summary: null, history: []});
+  div.appendChild(badges);
+  addSavedTrace(div, item);
+}
+
 function render(role, text, extras, partial = false) {
   const div = document.createElement('div');
   div.className = 'msg ' + role;
@@ -492,6 +577,7 @@ function render(role, text, extras, partial = false) {
   }
   log.appendChild(div);
   log.scrollTop = log.scrollHeight;
+  return div;
 }
 
 function renderError(msg, retryText, context, payload) {
@@ -719,70 +805,17 @@ async function submit(text, context = notebook.context(text), payload) {
         : 'Без дополнительной проверки';
       badges.appendChild(b);
     }
-    if (answerText) {
-      const copyBtn = document.createElement('button');
-      copyBtn.className = 'copy-btn'; copyBtn.type = 'button';
-      copyBtn.textContent = 'Копировать';
-      copyBtn.onclick = async () => {
-        try {
-          await navigator.clipboard.writeText(answerText);
-          copyBtn.textContent = 'Скопировано';
-        } catch {
-          copyBtn.textContent = 'Не удалось скопировать';
-        }
-        setTimeout(() => copyBtn.textContent = 'Копировать', 1600);
-      };
-      badges.appendChild(copyBtn);
-
-      // Sprint 22+ — feedback button «🚩 неправильный». Click flags
-      // this assistant turn to /api/flag_bad_answer with full context
-      // (question, answer, intent, tool_calls, elapsed_sec). Optional
-      // user note via prompt. Admin reviews at /admin/bad_answers.
-      const flagBtn = document.createElement('button');
-      flagBtn.className = 'flag-btn'; flagBtn.type = 'button';
-      flagBtn.textContent = 'Сообщить об ошибке';
-      flagBtn.title = 'Отправить вопрос и ответ администратору для проверки';
-      flagBtn.onclick = async () => {
-        const note = window.prompt(
-            'Администратор получит вопрос, ответ и детали запроса. При желании добавьте комментарий.',
-            '');
-        if (note === null) return;  // user cancelled
-        flagBtn.disabled = true;
-        flagBtn.textContent = '⏳ отправляю...';
-        try {
-          const r = await fetch('/api/flag_bad_answer', {
-            method: 'POST',
-            signal: WCAccount.signal,
-            headers: {'Content-Type': 'application/json', ...WCAccount.authHeaders()},
-            body: JSON.stringify({
-              question: text,
-              answer: answerText,
-              intent: intentLabel,
-              intent_confidence: intentConfidence,
-              tool_calls: final ? (final.tool_calls || tools) : tools,
-              elapsed_sec: final ? final.elapsed_sec : null,
-              render_meta: final ? (final.render_meta || null) : null,
-              critic_summary: criticInfo ? criticInfo.summary : null,
-              user_note: note,
-              history: [...JSON.parse(payload).history, {role:'user', content:text}].slice(-10),
-            }),
-          });
-          WCAccount.check(r);
-          if (r.ok) {
-            const body = await r.json().catch(() => ({}));
-            flagBtn.textContent = '✓ записано (' + (body.id || 'ok') + ')';
-            flagBtn.classList.add('flag-btn-sent');
-          } else {
-            flagBtn.textContent = '✗ ошибка ' + r.status;
-            flagBtn.disabled = false;
-          }
-        } catch (err) {
-          flagBtn.textContent = '✗ сеть';
-          flagBtn.disabled = false;
-        }
-      };
-      badges.appendChild(flagBtn);
-    }
+    answerActions(badges, {
+      question: text,
+      answer: answerText,
+      intent: intentLabel,
+      intent_confidence: intentConfidence,
+      tool_calls: final.tool_calls || tools,
+      elapsed_sec: final.elapsed_sec,
+      render_meta: final.render_meta || null,
+      critic_summary: criticInfo ? criticInfo.summary : null,
+      history: [...JSON.parse(payload).history, {role:'user', content:text}].slice(-10),
+    });
     live.appendChild(badges);
 
     // Sprint 11.5: retry-with-scope on clarify. Pre-fill the textarea with
@@ -980,8 +1013,19 @@ if (!readSetting(ONB_KEY) && loadHistory().length === 0) {
 }
 
 // restore history
-for (const m of loadHistory()) {
-  render(m.role, m.content, null, m.partial);
+{
+  const saved = [...notebook.get().items];
+  let question = '';
+  for (const m of loadHistory()) {
+    if (m.role === 'user') {
+      question = m.content;
+      render('user', question);
+      continue;
+    }
+    // Repeated questions can have identical answers. Take records in order.
+    const at = saved.findIndex(i => i.question === question && i.answer_md === m.content);
+    restoreAnswer(question, m, at < 0 ? null : saved.splice(at, 1)[0]);
+  }
 }
 renderSuggestions();
 // The sign-in gate keeps the chat hidden during restore. Wait for the
