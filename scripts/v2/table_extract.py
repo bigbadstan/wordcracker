@@ -185,10 +185,16 @@ def _research_extract(tool: str, data: Any) -> list[dict]:
                                     "limited_coverage": data["partial"]} for r in data["rows"]])
 
 
+def _book_opening_extract(tool: str, data: Any) -> list[dict]:
+    # The opening passage is evidence for the summary, not a notebook cell.
+    return _generic_extract(tool, data.get("examples")) if isinstance(data, dict) else []
+
+
 TABLE_EXTRACTORS: dict[str, Callable[[str, Any], list[dict]]] = {
     "affinity_by_author": _affinity_extract,
     "affinity_by_book": _affinity_extract,
     "research_word_set": _research_extract,
+    "book_opening": _book_opening_extract,
     "word_freq_timelines": _timeline_extract,
 }
 

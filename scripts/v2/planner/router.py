@@ -80,6 +80,10 @@ def _inject(args: dict, prior_results: list[ToolResult],
         return args
     src = prior_results[depends_on[-1]]
     out = dict(args)
+    if inject_as == "unique_book":
+        from .book_dialogue import one_edition
+        row = one_edition(src.data) if src.ok else None
+        return {**out, "pg_id": row["id"]} if row else None
     if not src.ok or src.data is None:
         if "@" in inject_as:
             return None  # B121 — rank source failed → skip, not dispatch {}

@@ -1196,6 +1196,9 @@ def _dispatch_render(
         raise RenderCancelled("cancelled before render")
     if evidence_only or _expired(request_budget):
         return _deadline_answer(question, plan, results)
+    if plan.intent in {"book_about", "book_examples", "book_editions"}:
+        from .book_response import render_book
+        return render_book(question, plan, results, model, ollama_host, cancel_event, request_budget)
     if plan.intent == "export_word_list" and plan.entities.raw_misc.get("_prior_words"):
         words = plan.entities.raw_misc["_prior_words"]
         fmt = plan.entities.export_format or "csv"
@@ -1576,13 +1579,15 @@ def _plan_turn(question, history, turn, _v5_env, cancel_event=None) -> _Planned:
                     v4_followup_report, v4_planner_used, v4_planner_report)
 
 
-def _checkpoint(turn, plan, results, partial):
+def _checkpoint(turn, plan, results, partial, answer=""):
+    if turn is None and plan.intent in {"book_about", "book_examples", "book_editions"}:
+        turn = Turn()
     if turn is None and plan.intent == "book_readability_compare" and (plan.entities.raw_misc or {}).get("author_pair"):
         # Legacy web queries need the same joined table as notebook clients.
         turn = Turn()
     if turn is None:
         return {}
-    return {"research": turn.finish(plan, results, partial)}
+    return {"research": turn.finish(plan, results, partial, answer=answer)}
 
 
 # ---------- ask() — non-streaming ----------
@@ -1832,7 +1837,7 @@ def ask(
     return {
         "answer": answer,
         "stop_reason": stop_reason, "partial": partial,
-        **_checkpoint(turn, plan, rr.results, partial),
+        **_checkpoint(turn, plan, rr.results, partial, answer),
         "tool_calls": tool_calls,
         "iterations": len(executed),
         "critic": {
@@ -2192,7 +2197,7 @@ def ask_stream(
            "iterations": len(executed),
            "elapsed_sec": round(time.perf_counter() - t0, 2),
            "intent": intent.label, "partial": partial, "stop_reason": stop_reason,
-           **_checkpoint(turn, plan, results, partial)}
+           **_checkpoint(turn, plan, results, partial, answer)}
 
 
 # ---------- introduction text (no LLM) ----------
