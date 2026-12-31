@@ -24,7 +24,7 @@ _AUTHOR_SOURCES = {"author_closest", "author_lookup", "author_metadata"}
 _EDITABLE = _AUTHOR_SOURCES | {"author_vocab", "author_top_words", "book_vocab", "word_contexts",
              "learning_books", "top_authors_books", "book_recommendation"}
 _STRING_FIELDS = {
-    "book_id": r"PG[1-9]\d{0,8}",
+    "book_id": r"PG[1-9][0-9]{0,8}",
     "book_title": r"[^\x00-\x1f<>]{1,200}",
     "word": _TOKEN.pattern,
     "country": r"[A-Z]{2}",
@@ -63,6 +63,16 @@ def _read_scope(scope: dict) -> tuple[str, Entities] | None:
         return None
     fields = dict(scope)
     label = fields.pop("intent", "")
+    if "offers" in fields:
+        from .book_dialogue import CHOICES
+        offers = fields.pop("offers")
+        _require(isinstance(offers, list) and 1 <= len(offers) <= 8 and
+                 all(isinstance(x, str) and x in CHOICES for x in offers))
+    if label == "book_lookup":
+        _require(set(fields) <= {"book_id", "book_title", "cefr"} and "book_id" in fields)
+        for key, value in fields.items():
+            _require(isinstance(value, str) and re.fullmatch(_STRING_FIELDS[key], value))
+        return None
     if label == "author_compare":
         # A comparison is an ordered subject in its own right. It must never
         # enter the generic single-author path with a missing author filter.
@@ -253,6 +263,9 @@ def recover_comparison_scope(question: str) -> dict:
 def _scope(plan: QueryPlan, results=()) -> dict:
     label = "author_top_words" if plan.intent == "book_top_words" else plan.intent
     e = plan.entities
+    if label in {"book_about", "book_examples", "book_editions", "book_lookup", "book_readability"}:
+        from .book_dialogue import book_scope
+        return book_scope(plan, results)
     if label == "book_readability_compare" and e.raw_misc.get("author_pair"):
         pair = {"intent": "author_compare", "authors": list(e.raw_misc["author_pair"]), "reading": True}
         if e.cefr:
@@ -429,7 +442,28 @@ def validate(context):
     selected = _word_list(context.get("selected", []))
     if source is not None:
         _require(isinstance(source, dict) and {"id", "words", "scope"} <= set(source)
-                 <= {"id", "words", "scope", "compare_question"})
+                 <= {"id", "words", "scope", "compare_question", "previous_question", "previous_answer", "books"})
+        _require(isinstance(source["scope"], dict))
+        if "previous_question" in source:
+            q = source["previous_question"]
+            _require("previous_answer" in source and source["scope"] == {}
+                     and isinstance(q, str) and 1 <= len(q) <= 512 and q.strip())
+        if "previous_answer" in source:
+            answer = source["previous_answer"]
+            _require(not {"action", "params"} & set(context) and
+                     not {"books", "compare_question"} & set(source) and "offers" not in source["scope"]
+                     and isinstance(answer, str) and 1 <= len(answer) <= 1600 and answer.strip())
+        if "books" in source:
+            books = source["books"]
+            _require(isinstance(books, list) and 1 <= len(books) <= 20 and "action" not in context
+                     and "compare_question" not in source)
+            for b in books:
+                _require(isinstance(b, dict) and set(b) == {"id", "title", "author"}
+                         and isinstance(b["id"], str) and re.fullmatch(_STRING_FIELDS["book_id"], b["id"]))
+                for k, size in (("title", 200), ("author", 140)):
+                    _require(isinstance(b[k], str) and 1 <= len(b[k]) <= size and b[k].strip()
+                             and not re.search(r"[\x00-\x1f\x7f<>]", b[k]))
+            _require(len({b["id"] for b in books}) == len(books))
         if "compare_question" in source:
             q = source["compare_question"]
             _require(isinstance(q, str) and 1 <= len(q) <= 512 and q.strip()
@@ -528,6 +562,20 @@ class Turn:
         pool = source.get("words", [])
         selected = set(self.selected)
         words = [w for w in pool if not selected or w in selected]
+        if self.action == "query":
+            from .book_dialogue import book_question, resolve_choice
+            plan, operation = resolve_choice(question, source, words)
+            if plan:
+                self.action = "edit"
+                return plan
+            if operation:
+                self.action = operation
+            else:
+                plan, inherited = book_question(question, source)
+                if plan:
+                    if inherited:
+                        self.action = "edit"
+                    return plan
         if self.action == "query" and source.get("scope", {}).get("intent") == "author_compare":
             from .pair_context import continue_pair
             if plan := continue_pair(question, source["scope"]):
@@ -603,7 +651,7 @@ class Turn:
         # Fresh seeds (including explicit word lists) never consume an old answer.
         return edits.resolve(question, [], reading_checked=True)
 
-    def finish(self, plan: QueryPlan, results, partial: bool) -> dict:
+    def finish(self, plan: QueryPlan, results, partial: bool, *, answer="") -> dict:
         if partial:
             return {"version": 1, "result": None, "keep": True}
         if plan.intent == "book_readability_compare" and plan.entities.raw_misc.get("author_pair"):
@@ -624,6 +672,20 @@ class Turn:
         # original filters, not the unrelated latest turn in the transcript.
         if self.source and self.action in {"common", "usage", "level", "translate", "define", "export"}:
             scope = dict(self.source["scope"])
+        if plan.intent in {"book_about", "book_examples", "book_editions"} and not scope:
+            return {"version": 1, "result": None}
+        # A menu belongs to a single completed answer. Never inherit it
+        # from a parent, even if the analysis retains the same subject.
+        scope.pop("offers", None)
+        if scope and answer:
+            from .dialogue_choices import extract_offers
+            if plan.intent == "book_about":
+                from scripts.v2.book_response import book_offers
+                offers = book_offers(answer)
+            else:
+                offers = extract_offers(answer)
+            if offers:
+                scope["offers"] = offers
         if not words and not scope and not tables:
             return {"version": 1, "result": None}
         result = {"id": uuid.uuid4().hex, "intent": plan.intent, "words": words,

@@ -543,3 +543,127 @@ test("a malformed or stale acknowledgement cannot mark a dirty account as saved"
     account.model.destroy();
   }
 });
+
+const lookup = (id,scope={}) => wire(id,{intent:"book_lookup",kind:"scope",words:[],scope});
+const ghost = "The Canterville Ghost о чём книга?";
+const offers = "Хотите, могу следующим шагом:\n\n1. Найти примеры употребления слов из этой книги в корпусе?\n2. Посмотреть другие книги Oscar Wilde в корпусе?";
+test("a short choice uses the active structured offers or a bounded legacy answer, never both",()=>{
+  const storage=store();
+  const m=tab(storage).model;
+  const answer="do not send the prefix "+"📚".repeat(2000)+"\n\n"+offers;
+  const scope={intent:"book_lookup",book_id:"PG14522",book_title:"The Canterville Ghost",offers:["examples","author_books"]};
+  assert.ok(m.commit(lookup("old"),ghost,answer));
+  assert.ok(m.commit(lookup("new",scope),ghost,offers));
+  m.setReader({level:"B2"});
+  m.markKnown(["hidden"],true);
+  m.markRead("PG123",true);
+  const restored=tab(storage).model;
+  assert.deepEqual(plain(restored.context("хочу 1")),{version:1,selected:[],source:{id:"new",words:[],scope}});
+  restored.activate("old");
+  for(const q of ["хочу 1","давай второй вариант","1","первое","номер два","option 1","The second one, please!",
+      "Вариант № 2","выбираю пункт 1","покажи 1"]) {
+    assert.deepEqual(plain(restored.context(q)),{version:1,selected:[],source:{
+      id:"old",scope:{},words:[],previous_answer:Array.from(answer).slice(-1600).join(""),previous_question:ghost}},q);
+  }
+  for(const q of ["1 книга","хочу 1 на B1","дай 1 пример в другой книге","про что второй рассказ?",
+      "Какой автор?","2001","топ 1","Что значит option 1?",""]) {
+    assert.deepEqual(plain(restored.context(q).source),{id:"old",scope:{},words:[]},q);
+  }
+  assert.equal(restored.context("1",{action:"usage"}).source.previous_answer,undefined);
+  assert.equal(restored.context("Что мне почитать по профилю?").action,"reader");
+  restored.activate(null);
+  assert.equal(restored.context("1").source,null);
+});
+
+test("legacy recovery excludes rankings, unnumbered text and unrelated previous questions",()=>{
+  const m=tab().model;
+  for(const [i,answer] of ["Можно найти примеры и другие книги.","1. Oscar Wilde\n2. Arthur Conan Doyle",
+      "1. Ordinary text","| 1. | old |\n| 2. | new |",offers+"\n"+"x".repeat(1600)].entries()){
+    assert.ok(m.commit(lookup("none"+i),ghost,answer));
+    assert.deepEqual(plain(m.context("давай 2").source),{id:"none"+i,scope:{},words:[]});
+  }
+  const answer="Would you like me to:\n**1.** Find examples?\n**2.** Show other books?";
+  for(const [i,q] of ["Найди книгу",ghost.repeat(30)].entries()){
+    assert.ok(m.commit(lookup("lookup"+i),q,answer));
+    assert.deepEqual(plain(m.context("1").source),{id:"lookup"+i,words:[],scope:{},previous_answer:answer});
+  }
+  assert.ok(m.commit(wire("other"),ghost,offers));
+  assert.equal(m.context("1").source.previous_question,undefined);
+  assert.equal(m.context("1").source.previous_answer,offers);
+  assert.equal(m.get().items.at(-1).answer_md,offers);
+});
+
+test("a plot question carries only catalogue identity from the selected result",()=>{
+  const storage=store(),m=tab(storage).model;
+  const book={id:"PG14522",title:"The Canterville Ghost",author:"Wilde, Oscar"};
+  for(const [tool,intent,key] of [
+    ["top_books_by_downloads","learning_books","id"],["top_books_by_country","book_recommendation","id"],
+    ["top_books_by_recency","book_recommendation","id"],["book_readability","book_readability_compare","pg_id"],
+    ["reader_books","learning_books","pg_id"],["author_readability","book_readability_compare","pg_id"]
+  ]) {
+    const scope=tool==="author_readability" ? {intent:"author_compare",authors:["Wilde, Oscar","Doyle, Arthur Conan"],reading:true} :
+      {intent,cefr:"B2"};
+    const action=tool==="reader_books"?"reader":"query";
+    const tables=[{tool,columns:["title","focus_hits","author",key,"known_hits"],rows:[
+      [book.title,111,book.author,book.id,222],[book.title,111,book.author,book.id,222]]}];
+    assert.ok(m.commit(wire(tool,{intent,action,kind:"scope",words:[],scope,tables}),"Books",offers));
+  }
+  m.setReader({level:"B2"});
+  m.markKnown(["private"],true);
+  m.markRead("PG234",true);
+  const restored=tab(storage).model;
+  for(const item of restored.get().items) {
+    restored.activate(item.id);
+    for(const q of [ghost,"О чем она?","О чём эта книга?","Краткое содержание","Расскажи сюжет",
+        "What is The Canterville Ghost about?","Summarize this book","Plot summary of The Canterville Ghost"]) {
+      const ctx=restored.context(q);
+      assert.deepEqual(plain(ctx),{version:1,selected:[],source:{id:item.id,scope:plain(item.scope),words:[],books:[book]}},q);
+      ctx.source.books[0].title="modified";
+    }
+    for(const q of ["Какие ещё книги?","А на B2?","Что мне почитать?","Переведи ghost","1","А у второго?",
+        "О чём говорит автор?","What is this phrase about?","Переведи plot","Как часто встречается plot?",
+        "What does summary mean?","Переведи synopsis","Translate plot summary","What does synopsis mean?",
+        "О чём мы говорили?","What is our conversation about?","О чём наш разговор?"]) {
+      assert.equal(restored.context(q).source?.books,undefined,q);
+    }
+    assert.equal(restored.context(ghost,{action:"usage"}).source.books,undefined);
+  }
+  restored.activate("reader_books");
+  assert.equal(restored.context("1").source.previous_answer,undefined);
+  assert.equal(restored.context("Только 3").action,"reader");
+  assert.equal(restored.context("Что мне почитать по профилю?").source,null);
+});
+
+test("a numbered offer on a reader card takes priority over a count edit",()=>{
+  const m=tab().model;
+  const scope={intent:"learning_books",cefr:"B2",offers:["examples","author_books"]};
+  m.setReader({level:"B2"});
+  m.markKnown(["hidden"],true);
+  assert.ok(m.commit(wire("reader",{intent:"learning_books",action:"reader",kind:"scope",words:[],scope}),"Books",offers));
+  assert.deepEqual(plain(m.context("покажи 1")),{version:1,source:{id:"reader",scope,words:[]},selected:[]});
+  const edit=m.context("Только 3");
+  assert.equal(edit.action,"reader");
+  assert.equal(edit.source.scope.offers,undefined);
+  assert.deepEqual(plain(edit.params.known),["hidden"]);
+  assert.deepEqual(plain(m.context("2").source.scope),scope);
+});
+
+test("edition hints are bounded, validated and never inferred from Markdown",()=>{
+  const m=tab().model;
+  const books=Array.from({length:25},(_,i)=>["PG"+(i+1),"Title "+i,"Author"]);
+  const bad=[["PG0","Invalid","Name"],["private","Hidden","Me"],["PG91","<title>","Name"],
+    ["PG92","x".repeat(201),"Name"],["PG93","Title","y".repeat(141)],["PG94","Title",null],
+    ["PG95","Title","Name\nName"],["PG96","  ","Name"]];
+  const columns=["id","title","author"];
+  const result={kind:"scope",words:[],scope:{intent:"learning_books"},intent:"learning_books"};
+  assert.ok(m.commit(wire("bad",{...result,tables:[
+    {tool:"unrelated",columns,rows:books},{tool:"reader_books",columns,rows:books},
+    {tool:"top_books_by_downloads",columns,rows:bad}]}),"Read","PG345 | Dracula | Bram Stoker"));
+  assert.equal(m.context(ghost).source.books,undefined);
+  assert.ok(m.commit(wire("large",{...result,tables:[
+    {tool:"top_books_by_downloads",columns,rows:[...bad,...books]},
+    {tool:"book_readability",columns:["pg_id","title","author"],rows:books}]}),"Read","Books"));
+  assert.deepEqual(plain(m.context(ghost).source.books),books.slice(0,20).map(([id,title,author])=>({id,title,author})));
+  assert.ok(m.commit(wire("notBooks",{tables:[{tool:"top_books_by_downloads",columns,rows:books}]}),"Words","Answer"));
+  assert.equal(m.context(ghost).source.books,undefined);
+});

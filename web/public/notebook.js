@@ -153,6 +153,76 @@
     if (tokens.some(t => /^(?:сравни|слов|лексик|перев|частот|цитат|compare|word|vocab|translat|quot|frequen|pg\d)/u.test(t))) return false;
     return tokens.some(t => /^(?:книг[аиуе]?|роман[ыа]?|рассказ(?:ы|ов)?|(?:по|про)?читать|чтени[еяю]|читается|легче|проще|осилю|подойд[еёу]т|[abcавс][12]|books?|novels?|stories|read(?:ing)?|easier|readability|suitable)$/u.test(t));
   }
+  function asksAboutBook(question) {
+    // Match the book requests in planner/book_dialogue.py. Individual words
+    // like "plot" and "summary" are also common vocabulary queries.
+    const q = question.trim().toLowerCase().replace(/\s+/g, " ");
+    if (/(?<![\p{L}\d])(?:слов[оа]?|выражение|идиома|говорит (?:автор|герой)|эта фраза|статья|речь|мы говорили|наш диалог|наш разговор|эти книги|обе книги|они|какие книги)(?![\p{L}\d])/u.test(q) ||
+        /\b(?:these books|this phrase|this word|we talking|our conversation|this chat)\b/u.test(q) ||
+        /^(?:(?:а|теперь|пожалуйста|please) )*(?:переведи|перевод|что значит|как часто|translate|what does|how often) /u.test(q)) return false;
+    return /(?<![\p{L}\d])(?:о ч[её]м|про что|в ч[её]м сюжет|краткое содержание|аннотаци[юя]|кратко (?:перескажи|расскажи)|расскажи (?:мне )?сюжет|какой (?:у не[её] )?сюжет)(?![\p{L}\d])/u.test(q) ||
+      /\b(?:plot summary|synopsis|summari[sz]e|what(?:['’]s| is) .{1,200} about)\b/u.test(q);
+  }
+  // Match a complete reply as in planner/dialogue_choices.py. Only the server
+  // decides which choices are supported and what each one means.
+  const numberWords = new Set((
+    "ноль нуль zero один одна одно первый первая первое первого первую one first " +
+    "два две второй вторая второе второго вторую two second три третий третья третье третьего третью three third " +
+    "четыре четвертый четвертая четвертое четвертого четвертую four fourth пять пятый пятая пятое пятого пятую five fifth " +
+    "шесть шестой шестая шестое шестого шестую six sixth семь седьмой седьмая седьмое seven seventh " +
+    "восемь восьмой восьмая восьмое eight eighth девять девятый девятая девятое nine ninth десять десятый десятая десятое ten tenth"
+  ).split(" "));
+  function offerContext(item, question) {
+    if (question.length > 120) return null;
+    const pick = question.toLowerCase().replace(/ё/g,"е").replace(/’/g,"'").trim()
+      .replace(/\s+/g," ").replace(/[ .!?…)]+$/u,"")
+      .replace(/^(?:да|ок|хорошо|пожалуйста|yes|ok|okay|please),? /u,"")
+      .replace(/^(?:я хочу|хочу|давай(?:те)?|выбираю|выбери|беру|покажи|мой выбор|i want|i choose|i pick|i'll take|i'd like|i would like|let's do|let's go with|go with|choose|select|pick|show me)[:,]? /u,"")
+      .replace(/^(?:the )?(?:(?:вариант|пункт|опция|опцию|ответ|шаг|option|choice|item|step) )?(?:(?:номер|number|no\.) |[№#] ?)?/u,"")
+      .replace(/,? (?:пожалуйста|please)$/u,"")
+      .replace(/ (?:вариант|пункт|опцию|ответ|шаг|option|choice|item|step|one)$/u,"");
+    if (!numberWords.has(pick) && !/^\d{1,3}(?:-?(?:й|я|е|ый|ой|ий|ая|ое)|st|nd|rd|th)?$/u.test(pick)) return null;
+    // Structured offers need only the active scope. In particular, "покажи 1"
+    // must not become a profile edit and send the reader's private marks.
+    if (has(item.scope,"offers")) return {};
+    if (item.action === "reader") return null;
+    const tail = Array.from(item.answer_md.slice(-3200)).slice(-1600).join("");
+    const text = tail.replace(/\*\*|__/g,"");
+    if (!/(?:хотите|могу|выберите|дальше|следующие шаги|would you like|i can|i could|choose|next)[^:\n?]{0,64}[:?]\s*1[.)]\s+\S/iu.test(text)) return null;
+    const context = {previous_answer:tail};
+    if (item.intent === "book_lookup" && !Object.keys(item.scope).length &&
+        Array.from(item.question).length <= 512 && asksAboutBook(item.question)) {
+      context.previous_question = item.question;
+    }
+    return context;
+  }
+  function* editionRows(tables) {
+    for (const t of tables || []) {
+      const col = t.columns;
+      const id = col.includes("pg_id") ? col.indexOf("pg_id") :
+        /^top_books_by_(?:downloads|country|recency)$/.test(t.tool) ? col.indexOf("id") : -1;
+      const title = col.findIndex(k => ["title","book","book_title"].includes(k));
+      const author = col.indexOf("author");
+      if (id >= 0 && title >= 0) for (const row of t.rows) {
+        yield {id:row[id],title:row[title],author:row[author]};
+      }
+    }
+  }
+  function bookContext(item) {
+    // Keep one catalogue entry per edition. Omit scores, reader matches,
+    // original questions and all unrelated tables from the request.
+    const books = new Map();
+    const label = (s,limit) => typeof s === "string" && s.trim() &&
+      !/[\x00-\x1f\x7f<>]/.test(s) && Array.from(s.trim()).length <= limit;
+    const tables = item.tables?.filter(t =>
+      /^(?:reader_books|author_readability|book_readability|top_books_by_(?:downloads|country|recency))$/.test(t.tool));
+    for (const {id,title,author} of editionRows(tables)) {
+      if (!editionOK(id) || books.has(id) || !label(title,200) || !label(author,140)) continue;
+      books.set(id,{id,title:title.trim(),author:author.trim()});
+      if (books.size === 20) break;
+    }
+    return [...books.values()];
+  }
   function authorInfo(item) {
     if (!item || isAuthorComparison(item)) return null;
     const {scope} = item;
@@ -190,13 +260,7 @@
     const byId = new Map(state.items.map(i => [i.id,i]));
     if (enabled) for (const item of [...state.items].reverse()) {
       const s = item.scope;
-      for (const t of item.tables || []) {
-        const col = t.columns;
-        const id = col.includes("pg_id") ? col.indexOf("pg_id") :
-          /^top_books_by_(?:downloads|country|recency)$/.test(t.tool) ? col.indexOf("id") : -1;
-        const title = col.findIndex(k => ["title","book","book_title"].includes(k));
-        if (id >= 0 && title >= 0) for (const row of t.rows) book(row[id],row[title],false);
-      }
+      for (const {id,title} of editionRows(item.tables)) book(id,title,false);
       if (item.action === "reader" || item.kind === "collection") continue;
       results++;
       if (!inferredLevel) inferredLevel = requestedLevel(item);
@@ -279,6 +343,8 @@
     const author = edit ? authorInfo(active) :
       (!direct && authorInfo(active)) || profile.authors[0];
     const source = edit ? {id:active.id,scope:copyScope(active.scope),words:[]} : null;
+    // A reader edit takes only the current reading filters, never the menu.
+    if (source) delete source.scope.offers;
     const operation = profileOperation(profile,author,level);
     if (edit) operation.params.followup = true;
     return {version:1,source,...operation};
@@ -629,10 +695,19 @@
       context(question, operation) {
         const item = state.items.find(i => i.id === state.activeId);
         if (operation?.action === "reader") return {version:1,source:null,...operation};
-        const personal = !operation && readerContext(state,question,item);
+        const offer = !operation && item && question && offerContext(item,question);
+        const personal = !operation && !offer && readerContext(state,question,item);
         if (personal) return personal;
         const source = item ? {id: item.id, words: [...item.words], scope: copyScope(item.scope)} : null;
-        if (!operation && legacyReadingFollowup(item, question)) source.compare_question = item.question;
+        if (offer) Object.assign(source,offer);
+        else if (!operation && item && question) {
+          if (legacyReadingFollowup(item, question)) source.compare_question = item.question;
+          else if (["learning_books","book_recommendation","book_readability_compare"].includes(item.intent) &&
+                   asksAboutBook(question)) {
+            const books = bookContext(item);
+            if (books.length) source.books = books;
+          }
+        }
         return {version: 1, source, selected: [...state.selected]};
       },
       commit(research, question, answer_md, tables) {

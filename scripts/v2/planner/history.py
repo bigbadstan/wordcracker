@@ -357,6 +357,13 @@ def _is_context_swap(text: str) -> bool:
 def local_followup_plan(question: str, history: list[dict] | None):
     """Resolve explicit operations on the last visible result before LLM planning."""
     from scripts.v2.planner.followups import resolve
+    from .book_dialogue import book_question, transcript_choice
+    if history:
+        if plan := transcript_choice(question, history):
+            return plan
+    plan, _ = book_question(question, {})
+    if plan:
+        return plan
     if history:
         from .pair_context import transcript_pair
         if plan := transcript_pair(question, history):
