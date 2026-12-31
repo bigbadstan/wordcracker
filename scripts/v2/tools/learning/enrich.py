@@ -116,7 +116,8 @@ def enrich_word(word: str, contexts=None, lemma_hint: str = "",
         if raw.get("example_sentence"):
             raw["example_sentence"] = ""
             honesty_notes.append(
-                "example_sentence УДАЛЁН (LLM-сочинённый) — примеры "
+                "example_sentence пуст. Если примеров нет, пиши ровно «Примеров "
+                "в этих данных нет» и НЕ объясняй причину. Примеры "
                 "употребления бери только из корпусных сниппетов "
                 "(hybrid_search / word_contexts)")
         # 3. propn-гейт перевода (S4: galatz — город Галац из «Дракулы» —
@@ -144,6 +145,9 @@ def enrich_word(word: str, contexts=None, lemma_hint: str = "",
                 f"перевод НЕ публикуется; вместо перевода пиши ровно: "
                 f"«имя собственное (вероятно топоним/персонаж)»")
         elif raw.get("translation_ru") or raw.get("translation"):
+            # The reviewer never sees _render_note. Without this field it
+            # refuted the caveat below as an invented origin (QA 3.0.4, WC-04).
+            raw["translation_source"] = "model"
             # 3a. Словаря EN→RU в стеке нет (Phase 0b R-28) — перевод
             # остаётся LLM-генерацией и обязан носить видимый кэвиат.
             honesty_notes.append(

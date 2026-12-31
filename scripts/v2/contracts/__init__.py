@@ -134,6 +134,8 @@ INTERNAL_V2_KEYS = frozenset({
     # (имя собственное не переводится; рендерер пишет «имя собственное
     # (вероятно топоним/персонаж)» вместо перевода)
     "propn_gate",
+    # QA 3.0.4 WC-04 — origin of the translation, set by enrich_word.
+    "translation_source",
     "min_corpus_count_used", "min_corpus_count_requested",
     "empty_sides", "cosine_is_structural_zero", "shared_top_words_count",
     "metric_explanations", "proper_noun_filter",

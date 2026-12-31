@@ -448,16 +448,73 @@ def review(answer: str, tool_results_summary: list[dict], *,
     )
 
 
-def annotate_answer(answer: str, verdict: CriticVerdict) -> str:
-    """Append a ⚠️ block to the answer if the critic flagged issues.
+_CLAIM_REASON_RE = re.compile(r"\s+[—–-]\s+")
+_SENTENCE_END_RE = re.compile(r"(?<=[.!?])\s+(?=\S)")
+_LIST_MARKER_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s*$")
 
-    Stays out of the way when verified — no decoration."""
+
+def _plain(text: str) -> str:
+    return " ".join(re.sub(r"[*_`«»\"“”]", "", text).casefold().replace("ё", "е").split()).strip(" .,;:!?…")
+
+
+def _states(sentence: str, claims: list[str]) -> bool:
+    """Does the sentence contain the claim, or the claim without its reason?"""
+    plain = _plain(sentence)
+    return any(c in plain for c in claims)
+
+
+def remove_claims(answer: str, claims: list[str]) -> tuple[str, list[str]]:
+    """Cut refuted sentences from the prose. Return the claims left in place.
+
+    Tables and headings stay intact. A claim that cannot be located keeps its
+    warning, because silence would present it as verified.
+    """
+    remaining = []
+    for claim in claims:
+        # «quote — reason». Try the longest quote first, so a dash inside the
+        # sentence itself does not shorten it to an ambiguous fragment.
+        parts = _CLAIM_REASON_RE.split(claim)
+        found = False
+        for size in range(len(parts), 0, -1):
+            quote = _plain(" — ".join(parts[:size]))
+            if len(quote) < 12:
+                break
+            variants = [quote, quote.replace(" — ", " – "), quote.replace(" — ", " - ")]
+            lines = []
+            for line in answer.split("\n"):
+                if line.lstrip().startswith(("|", "#")) or not _states(line, variants):
+                    lines.append(line)
+                    continue
+                kept = [s for s in _SENTENCE_END_RE.split(line) if not _states(s, variants)]
+                rest = " ".join(kept)
+                found = found or len(rest) < len(line)
+                if rest.strip() and not _LIST_MARKER_RE.match(rest):
+                    lines.append(rest)
+            if found:
+                answer = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+                break
+        if not found:
+            remaining.append(claim)
+    return answer, remaining
+
+
+def annotate_answer(answer: str, verdict: CriticVerdict) -> str:
+    """Publish one consistent version of a reviewed answer.
+
+    A refuted explanation leaves the prose instead of being contradicted by a
+    footer. Claims that cannot be located are still listed as unverified."""
     if verdict.verified and not verdict.has_issues():
         return answer
-    lines = [answer.rstrip(), "", "---", ""]
-    if verdict.unsupported_claims:
+    body, claims = remove_claims(answer, verdict.unsupported_claims)
+    removed = len(claims) < len(verdict.unsupported_claims)
+    if removed and not body:
+        body, claims, removed = answer, verdict.unsupported_claims, False
+    lines = [body.rstrip(), "", "---", ""]
+    if removed:
+        lines += ["ℹ️ Часть пояснений убрана. Данные запроса их не подтвердили.", ""]
+    if claims:
         lines.append("⚠️ **Проверь следующие утверждения** — они не подкреплены явными данными tool:")
-        for c in verdict.unsupported_claims[:5]:
+        for c in claims[:5]:
             lines.append(f"- {c}")
         lines.append("")
     if verdict.missing_caveats:
@@ -465,8 +522,10 @@ def annotate_answer(answer: str, verdict: CriticVerdict) -> str:
         for m in verdict.missing_caveats[:3]:
             lines.append(f"- {m}")
         lines.append("")
-    lines.append(f"_Critic: {verdict.summary}_")
-    return "\n".join(lines)
+    if not removed:
+        # The summary was written about the original text.
+        lines.append(f"_Critic: {verdict.summary}_")
+    return "\n".join(lines).rstrip()
 
 
 # =====================================================================
