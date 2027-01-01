@@ -11,6 +11,7 @@ from dataclasses import replace
 
 from scripts.v2.lexeme import WORD as _LEXEME
 from .builders._common import PlanStep, QueryPlan
+from .author_origin import author_origin
 from .entities import KNOWN_BOOKS, Entities, extract, _LEVEL_RE, normalize_cefr
 from scripts.v2.patterns.registry import conflicting_book_languages
 from .history import is_repeat_request
@@ -112,7 +113,8 @@ _POS = re.compile(r"прилагательные|существительные|
 _BOOK = re.compile(r"(?:во?|in)\s+(?:(?:книге|романе|the book)\s+)?(.+)", re.I)
 _WORD = re.compile(rf"(?:слово |word )?({_LEXEME.pattern})(?: в той же книге| in the same book)?")
 _READING = re.compile(
-    r"(?:(?:для|for) )?[abc][12]|\w+ских(?: авторов)?|[a-z]+ authors|"
+    r"(?:(?:для|for) )?[abc][12]|\w+[сц]ких(?: авторов| писателей)?|[a-z]+ authors|"
+    r"именно книги (?:\w+[сц]ких (?:авторов|писателей)|(?:авторов|писателей) из \w+)|"
     r"(?:без архаизмов|without archaic words)", re.I)
 
 
@@ -132,6 +134,8 @@ def _change(q: str):
             return "language", e.lang_hint
     if _READING.fullmatch(tail):
         e = extract(q)
+        if not e.country and (origin := author_origin(tail + " авторов")):
+            e = replace(e, country=origin.country)  # «только ирландских»
         if e.cefr or e.country or e.exclude_archaic:
             return "reading", e
     if m := _BOOK.fullmatch(tail):

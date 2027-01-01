@@ -7,6 +7,10 @@ Phase 4 / T4 (REMEDIATION_BRIEF) — extracted from plan.py.
 """
 from __future__ import annotations
 
+from scripts.v2.patterns.registry import (
+    EXPLICIT_TEXT_LANGUAGE_RE, LANGUAGE_ONLY_RE, TRANSLATION_TARGET_RE,
+)
+from scripts.v2.planner.author_origin import mentioned_countries
 from scripts.v2.planner.entities import Entities
 from scripts.v2.planner.builders._common import (
     PlanStep,
@@ -39,16 +43,33 @@ def _plan_country_compare(e: Entities) -> QueryPlan:
                          "сигнатур", "перекос")
     lexicon_query = any(m in raw_lc for m in _lexicon_markers)
 
+    # «BrE vs AmE» names no country and keeps the GB/US default. Any other
+    # pair must be the one requested.
+    text = (e.raw_misc or {}).get("raw_text") or ""
+    for language in (EXPLICIT_TEXT_LANGUAGE_RE, LANGUAGE_ONLY_RE, TRANSLATION_TARGET_RE):
+        text = language.sub(" ", text)
+    named = mentioned_countries(text)
+    if set(named) <= {"GB", "US"}:
+        named = ["GB", "US"]
+    if len(named) != 2:
+        return QueryPlan(
+            intent="country_compare", entities=e, steps=[],
+            needs_clarify=True, authoritative_clarify=True,
+            clarify_question="Сравнение работает для двух стран. Какие две взять? "
+                             "Например, «сравни русских и французских авторов».",
+            explain="country comparison needs exactly two countries",
+        )
+    first, second = named
     steps: list[PlanStep] = [
         PlanStep(tool="top_authors_by_country",
-                 args={"country": "GB", "metric": "books", "top": 10}),
+                 args={"country": first, "metric": "books", "top": 10}),
         PlanStep(tool="top_authors_by_country",
-                 args={"country": "US", "metric": "books", "top": 10},
+                 args={"country": second, "metric": "books", "top": 10},
                  optional=True),
     ]
     notes = [
         "Это country_compare — у пользователя в вопросе сравнение двух "
-        "стран (typically GB vs US). В ответе ОБЯЗАТЕЛЬНО покажи "
+        f"стран — {first} и {second}. В ответе ОБЯЗАТЕЛЬНО покажи "
         "ОБЕ страны side-by-side (две равноправные таблицы или одну "
         "таблицу с двумя колонками). НЕ обрывайся на первой стране и "
         "не предлагай пользователю «уточнить про вторую» — данные уже "
@@ -76,14 +97,14 @@ def _plan_country_compare(e: Entities) -> QueryPlan:
         notes.append(
             "Запрос специально про ЛЕКСИКУ — план добавил affinity_by_author "
             "для leader каждой страны. В ответе покажи сигнатурные слова "
-            "лидера GB и лидера US side-by-side (две колонки или таблица "
+            f"лидера {first} и лидера {second} side-by-side (две колонки или таблица "
             "со страной/автором как ключом), не только списки авторов."
         )
     return QueryPlan(
         intent="country_compare", entities=e,
         steps=steps,
         expected_cost="medium",
-        explain=("top_authors_by_country GB + US — composite side-by-side"
+        explain=(f"top_authors_by_country {first} + {second} — composite side-by-side"
                   + (" + affinity for leaders (lexicon contrast)"
                      if lexicon_query else "")),
         render_notes=notes,

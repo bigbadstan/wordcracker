@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
+from .author_origin import author_origin
 from scripts.v2.patterns.registry import (
     BOOK_COUNT_RE, BOOK_LANGUAGE_RE, BOOK_ORIGIN_RE, EXPLICIT_TEXT_LANGUAGE_RE, LANGUAGE_ONLY_RE,
     WORD_NEIGHBOURS_RE, WORD_SENTENCE_RE, TRANSLATION_TARGET_RE,
@@ -528,7 +529,7 @@ COUNTRY_ALIASES: dict[str, str] = {
     "uk": "GB", "брит": "GB", "английск": "GB",
     "американск": "US", "american": "US", "американ": "US", "usa": "US", "ame": "US", "amer": "US",
     "сша": "US",
-    "русск": "RU", "russian": "RU", "russia": "RU",
+    "русск": "RU", "российск": "RU", "russian": "RU", "russia": "RU",
     "французск": "FR", "french": "FR", "франция": "FR",
     "немецк": "DE", "german": "DE", "germany": "DE",
     "испанск": "ES", "spanish": "ES", "итальянск": "IT", "italian": "IT",
@@ -1296,6 +1297,9 @@ def _find_country(text: str) -> str | None:
     Cyrillic stems (русск, немецк, ...) still substring-match because they
     cover natural Russian morphology (немецк-ий/-ого/-ому/-ом/-их/-ие).
     """
+    origin = author_origin(text)
+    if origin and origin.country:
+        return origin.country
     # A bare national-literature hint ("French novel") remains a country
     # hint too. Only discard it when the author has a separate origin.
     if BOOK_ORIGIN_RE.search(text):
@@ -1814,7 +1818,7 @@ _LANG_HINT_PATTERNS = (
     # matches). Allow optional `\w*` to consume the inflection tail.
     # Phase 3 W-9 — also catch «роман / поэт» surface forms.
     (re.compile(
-        r"\b(?:русск\w+\s+(?:литератур|классик|книг|автор|поэз|роман|поэт)\w*|"
+        r"\b(?:(?:русск|российск)\w+\s+(?:литератур|классик|книг|автор|поэз|роман|поэт)\w*|"
         r"russian\s+(?:literature|classics?|books?|novels?|authors?|poets?)|"
         r"на\s+русском(?:\s+языке)?)",
         re.IGNORECASE,

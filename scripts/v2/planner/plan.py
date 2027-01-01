@@ -26,6 +26,10 @@ invariants. No `_plan_*` body lives here.
 """
 from __future__ import annotations
 
+import re
+
+
+from scripts.v2.planner.author_origin import author_origin
 from scripts.v2.planner.entities import Entities
 from scripts.v2.patterns.registry import conflicting_book_languages
 
@@ -191,6 +195,10 @@ def _regex_to_canonical(regex: str | None) -> str | None:
     return s
 
 
+# These rank a pool of books. Losing the origin would publish the world ranking.
+_RANKED_BOOKS = frozenset({"top_authors_books", "book_recommendation", "learning_books"})
+
+
 def build(intent: str, entities: Entities) -> QueryPlan:
     raw = (entities.raw_misc or {}).get("raw_text", "")
     if intent == "clarify" and conflicting_book_languages(raw):
@@ -204,6 +212,22 @@ def build(intent: str, entities: Entities) -> QueryPlan:
             ),
             explain="conflicting exclusive book languages",
         )
+    if intent in _RANKED_BOOKS:
+        origin = author_origin(raw)
+        if origin and origin.unresolved:
+            ru = re.search("[а-яё]", raw, re.I)
+            return QueryPlan(
+                intent=intent, entities=entities, steps=[],
+                needs_clarify=True, authoritative_clarify=True,
+                clarify_question=(
+                    f"Условие «{origin.unresolved}» применить не могу. Книги отбираются по одной стране автора, "
+                    "без исключений, регионов и городов. Какую страну взять? Например, «книги ирландских авторов»."
+                    if ru else
+                    f"I cannot apply “{origin.unresolved}”. Books are filtered by one author country, without "
+                    "exclusions, regions or cities. Which country should I use? For example, “books by Irish authors”."
+                ),
+                explain="author origin has no country filter",
+            )
     # A recommendation carrying an explicit CEFR needs measured editions,
     # even if a classifier chose the more general popularity intent.
     if (intent == "book_recommendation" and entities.cefr and not entities.multi_author_regex

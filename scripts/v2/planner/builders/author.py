@@ -41,7 +41,7 @@ _COUNTRY_PROBE_TOKENS: dict[str, str] = {
     "uk": "GB", "брит": "GB", "английск": "GB", "gb": "GB",
     "американск": "US", "american": "US", "американ": "US",
     "usa": "US", "us": "US", "amer": "US",
-    "русск": "RU", "russian": "RU", "russia": "RU",
+    "русск": "RU", "российск": "RU", "russian": "RU", "russia": "RU",
     "французск": "FR", "french": "FR", "франция": "FR",
     "немецк": "DE", "german": "DE", "germany": "DE",
 }

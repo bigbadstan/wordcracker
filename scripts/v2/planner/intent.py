@@ -1520,11 +1520,11 @@ RULES: list[tuple[Pattern[str], str, float]] = [
     # alongside `и / and`.
     (_re(r"\b(сравни\w*|compare)\b.{1,40}"
          r"\b(британск\w*|american\w*|brit\w*|british\w*|"
-         r"русск\w*|русских|french|французск\w*|"
+         r"русск\w*|российск\w*|french|французск\w*|"
          r"немецк\w*|german|gb|uk|us|usa)\w*\b.{1,40}"
          r"\b(и|или|and|or|with|против|vs|versus)\b.{1,40}"
          r"\b(американск\w*|american\w*|brit\w*|british\w*|британск\w*|"
-         r"русск\w*|french|французск\w*|"
+         r"русск\w*|российск\w*|french|французск\w*|"
          r"немецк\w*|german|gb|uk|us|usa)\w*\b.{0,60}"
          r"\b(автор\w*|author\w*|writer\w*|писател\w*|"
          r"литератур\w*|literature|корпус\w*|corpus|"
